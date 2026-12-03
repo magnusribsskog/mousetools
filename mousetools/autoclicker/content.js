@@ -1,0 +1,2862 @@
+// ============================================================================
+// MouseTools — AutoClicker · content script (the whole product, really)
+//
+// DESIGN CONSTRAINTS — read before touching:
+//  - The clicker icon IS the interface. Every clicker is a visible object
+//    on the page, configured in place via right-click. The popup is only a
+//    global view + panic button.
+//  - Anchor to elements, not coordinates, whenever possible. Fingerprint =
+//    CSS path + tag + id + text snippet; re-find on loss. Coordinates are
+//    the freehand fallback, not the default.
+//  - A silent fallback is indistinguishable from correct operation and is
+//    therefore unacceptable. Every stop has a reason and the reason is
+//    shown on the icon and in the config panel.
+//  - Safety valve default-on: stop after 10 minutes unless configured off.
+//  - Visual feedback via `outline` and our own shadow-DOM overlay only —
+//    never mutate the page's style attributes, never shift its layout.
+//  - Synthetic clicks are isTrusted:false. That is an honest limitation,
+//    documented in the README, not something to hide or hack around.
+//  - Twin-node gates (v0.3): a Sensor is a SECOND fingerprinted element
+//    that gates the clicks ("click collect when the counter reads ≥100").
+//    Waiting-for-condition is a healthy running state — amber eye, honest
+//    status, never an error. A LOST sensor is an error and says so. The
+//    Finger taps when clicking actually begins, not when the engine arms.
+// ============================================================================
+
+(() => {
+    "use strict";
+    if (window.__MT_LOADED) return;
+    window.__MT_LOADED = true;
+
+    const VALVE_DEFAULT_MIN = 10;      // the safety valve: default stop-after
+    const MIN_INTERVAL_MS   = 30;      // floor; below this is a DoS, not a tool
+    const MAX_MISSES        = 20;      // consecutive failed ticks before giving up...
+    // ...AND this long, because a count is not a time: at 50ms, 20 misses are
+    // one second, and a fast clicker quit on a page that was merely still
+    // drawing (0.5.22). An auto-started clicker waits longer still: on page
+    // load its target may not exist yet — Cookie Clicker builds its cookie
+    // and store in script, seconds after load on a slow machine, and every
+    // auto-start there died "target element lost" (Magnus, 2026-09-24).
+    const MISS_PATIENCE_MS  = 5000;
+    const LOAD_PATIENCE_MS  = 30000;
+
+    // ── The exit-loop guard (v0.5.6) ────────────────────────────────────────
+    // Reported by Magnus 2026-08-21: put a restart-on-load clicker on a
+    // navigation element and the page becomes unreachable. It loads, the
+    // clicker auto-starts, it clicks the link, the page is gone — and you were
+    // never on it long enough to remove the clicker. Every escape route the
+    // tool had went THROUGH the page: the icon, the panel, the hotkeys, even
+    // the popup's STOP ALL, which reaches into the tab you are no longer on.
+    // A safety valve you can only reach from inside the trap is not a valve.
+    //
+    // Three independent outs, deliberately not one:
+    //  - GRACE: an auto-start never fires instantly, so a hand always beats it.
+    //  - ARM: a global switch, held outside any page, that no page can defeat.
+    //  - TRAP DETECTION: a clicker that navigated away from its own page last
+    //    time refuses to auto-start, and says so.
+    const ARM_KEY           = "mtcfg:armed";   // NOT "mt:" — that prefix is pages
+    const AUTOSTART_GRACE_MS = 3000;   // hand-beats-machine window on load
+    const NAV_ATTRIBUTION_MS = 1500;   // unload this soon after our click = ours
+    const TRAP_RULE = 2;               // 2 = attributed by the page's own navigate (0.5.17)
+    // A guarded navigation click waits for the page to stop changing, then
+    // settles, then fires exactly once. The cap exists because "stable" is not
+    // reachable on a page with a spinner or a carousel, and a guard that can
+    // wait forever is a hang wearing a safety jacket.
+    const NAV_QUIET_MS   = 800;        // no DOM mutations for this long = stable
+    const NAV_SETTLE_MS  = 2000;       // Magnus's 2s, after stability
+    const NAV_CAP_MS     = 10000;      // give up waiting for quiet, say so, click
+    // Mutable: SPAs change pathname without a page load, so the key follows
+    // the route (see onRouteChange).
+    let storeKey = "mt:" + location.origin + location.pathname;
+
+    // Successive clickers get individual colors, assigned by id so they
+    // survive reload. When The Finger lands (v0.2), the minimized icon is
+    // the colorbearer.
+    const PALETTE = ["#ffd700", "#4fc3f7", "#ff6ec7", "#7cfc00",
+                     "#ff9f43", "#b39ddb", "#00e5cf", "#ff6b57"];
+
+    const hasChrome = typeof chrome !== "undefined" && chrome.storage && chrome.runtime;
+
+    // ── Shadow-DOM root (page CSS cannot touch us; we cannot leak) ──────────
+    const host = document.createElement("div");
+    host.id = "mousetools-root";
+    // Absolute at the document origin: children positioned in page
+    // coordinates scroll naturally with the content.
+    host.style.cssText =
+        "position:absolute;top:0;left:0;width:0;height:0;overflow:visible;" +
+        "z-index:2147483647;";
+    const root = host.attachShadow({ mode: "open" });
+    document.documentElement.appendChild(host);
+
+    const style = document.createElement("style");
+    style.textContent = `
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        .clicker { position: absolute; width: 0; height: 0; overflow: visible;
+                   font-family: monospace; }
+        .dot {
+            position: absolute; left: -4px; top: -4px; width: 8px; height: 8px;
+            border-radius: 50%; background: #ffd700; border: 1px solid #0f0f0f;
+            box-shadow: 0 0 4px rgba(0,0,0,.6); pointer-events: none;
+        }
+        .icon {
+            position: absolute; left: -14px; top: -46px; width: 28px; height: 28px;
+            border-radius: 50%; background: #0f0f0f;
+            border: 2px solid var(--mtc, #ffd700);
+            color: #ccc; display: flex; align-items: center; justify-content:
+            center; font-size: 12px; cursor: pointer; user-select: none;
+            box-shadow: 0 2px 6px rgba(0,0,0,.5);
+            transition: width .25s, height .25s, left .25s, top .25s,
+                        font-size .25s, opacity .25s, background .25s;
+        }
+        .icon.running { color: #2ed573; }
+        .icon.stopped-sad { color: #ff4757; }
+        /* Trust ring (v0.5.2): a fuel gauge for identity debt. It appears
+           ONLY once the target has drifted from the original anchor — a
+           clicker still on what you picked shows nothing, so the ring's
+           presence is itself the signal. The arc empties as agreement with
+           fp0 decays; at the floor the clicker stops itself. */
+        .icon::after {
+            content: ""; position: absolute; inset: -5px; border-radius: 50%;
+            pointer-events: none; opacity: 0; transition: opacity .25s;
+            background: conic-gradient(var(--mtc, #ffd700)
+                calc(var(--mt-trust, 1) * 360deg), transparent 0);
+            -webkit-mask: radial-gradient(farthest-side, transparent calc(100% - 3px), #000 calc(100% - 3px));
+                    mask: radial-gradient(farthest-side, transparent calc(100% - 3px), #000 calc(100% - 3px));
+        }
+        .icon.debt::after { opacity: .95; }
+        /* Gated (v0.3): running but waiting on the sensor. Amber, not
+           green — the truth is "armed and watching", not "clicking".
+           The eye does not tap: no hover tap animation while gated. */
+        .icon.gated { color: #ffa502; }
+        /* The mini dot is the clicker's own colour, which is how you tell two
+           clickers apart — but font-size:0 hides the glyph, so a gated dot
+           dropped the one distinction that matters more: waiting vs working.
+           At full size .icon.gated already overrides the per-clicker colour
+           for exactly this reason; the dot now agrees with it. Found while
+           writing the field test's icon legend and discovering the legend
+           would have been false (2026-08-21). */
+        .icon.gated.mini { background: #ffa502; }
+        .icon.gated.mini:hover { animation: none; }
+        /* The Finger (v0.2): tap animation is state, not spectacle —
+           three taps on start, an unhurried loop on hover. Deliberately
+           NOT tied to click rate: a 30ms interval would strobe. */
+        @keyframes mt-tap {
+            0%, 100% { transform: translateY(0); }
+            50%      { transform: translateY(3px) scale(.92); }
+        }
+        .icon.tapping { animation: mt-tap .3s ease-in-out 3; }
+        /* After the taps: fade to a small static dot — the colorbearer —
+           so a running clicker never becomes page noise. Bottom edge
+           stays put (stem contact at -18px). */
+        .icon.mini {
+            width: 14px; height: 14px; left: -7px; top: -32px;
+            font-size: 0; opacity: .85;
+            background: var(--mtc, #ffd700);
+        }
+        .icon.mini:hover {
+            width: 28px; height: 28px; left: -14px; top: -46px;
+            font-size: 12px; opacity: 1; background: #0f0f0f;
+            animation: mt-tap .5s ease-in-out infinite;
+        }
+        .icon:focus-visible, .sensorb:focus-visible {
+            outline: none;
+            box-shadow: 0 0 0 3px #ffd700, 0 2px 6px rgba(0,0,0,.8);
+        }
+        .stem {
+            position: absolute; left: -1px; top: -18px; width: 2px; height: 18px;
+            background: linear-gradient(#ffd700, transparent); pointer-events: none;
+        }
+        /* The sensor badge: the second node made visible — a small eye in
+           the owning clicker's color, pinned to the watched element. */
+        .sensorb {
+            position: absolute; width: 16px; height: 16px; border-radius: 50%;
+            background: #0f0f0f; border: 2px solid var(--mtc, #ffd700);
+            display: flex; align-items: center; justify-content: center;
+            font-size: 8px; cursor: pointer; user-select: none;
+            box-shadow: 0 2px 6px rgba(0,0,0,.5);
+        }
+        .panel {
+            position: absolute; width: 230px; background: #0f0f0f; color: #ccc;
+            border: 1px solid #ffd700; border-radius: 6px; padding: 10px;
+            font-family: monospace; font-size: 11px;
+            box-shadow: 0 4px 16px rgba(0,0,0,.6);
+        }
+        .panel h3 { color: #ffd700; font-size: 12px; margin-bottom: 8px; }
+        .panel .frow { display: flex; justify-content: space-between;
+                       align-items: center; margin-bottom: 6px; gap: 8px; }
+        .panel label { color: #888; white-space: nowrap; }
+        .panel input[type=checkbox] { width: auto; accent-color: #ffd700; }
+        .panel select {
+            background: #1a1a1a; border: 1px solid #333; border-radius: 4px;
+            color: #ccc; font-family: monospace; font-size: 11px; padding: 2px 4px;
+        }
+        .panel input {
+            width: 70px; background: #1a1a1a; border: 1px solid #333;
+            border-radius: 4px; color: #ccc; font-family: monospace;
+            font-size: 11px; padding: 2px 6px; outline: none; text-align: right;
+        }
+        /* The navigation warning. Amber, not red: it is not an error, it is
+           the tool telling you what the thing you picked actually does. */
+        .panel .navwarn {
+            border: 1px solid #664; border-radius: 4px; padding: 6px 7px;
+            margin-bottom: 6px; color: #ffa502; line-height: 1.45;
+        }
+        .panel .navwarn .navopt {
+            display: flex; align-items: center; gap: 5px; margin-top: 5px;
+            color: #aa8; white-space: normal;
+        }
+        .panel .navwarn input { width: auto; accent-color: #ffa502; }
+        /* What this clicker is aimed at, and by which of the two rules.
+           The panel never said, and the two modes answer "is my target
+           reachable?" differently — element mode refuses a covered target
+           (F7), point mode clicks whatever now sits at the coordinate,
+           because that is what a hand at that coordinate would hit. Same
+           picture on screen, opposite behaviour, and nothing on the panel
+           distinguished them. Found in the field 2026-08-21 (card 02). */
+        .panel .anchor { color: #7a7a86; margin: -4px 0 8px; line-height: 1.4;
+                         word-break: break-word; }
+        .panel .anchor b { color: #ccc; font-weight: 400; }
+        .panel .status { color: #666; font-style: italic; margin: 6px 0;
+                         min-height: 14px; }
+        .panel .status.bad { color: #ff4757; }
+        .panel .sread { color: #7aa7ff; font-style: italic; margin: 4px 0; }
+        .panel .p-spick {
+            cursor: pointer; font-family: monospace; font-size: 11px;
+            padding: 2px 8px; border-radius: 4px; background: none;
+            color: #7aa7ff; border: 1px solid #7aa7ff;
+        }
+        .panel .btns { display: flex; gap: 6px; margin-top: 8px; }
+        .panel button {
+            flex: 1; cursor: pointer; font-family: monospace; font-size: 11px;
+            font-weight: 700; padding: 4px 0; border-radius: 4px;
+            background: none; border: 1px solid;
+        }
+        .panel .b-start  { color: #2ed573; border-color: #2ed573; }
+        .panel .b-stop   { color: #ffa502; border-color: #ffa502; }
+        .panel .b-remove { color: #ff4757; border-color: #ff4757; }
+        .panel .b-close  { color: #666;    border-color: #444;    }
+        .hibox {
+            position: absolute; pointer-events: none;
+            border: 2px solid #ffd700; background: rgba(255,215,0,.12);
+            border-radius: 2px; display: none;
+        }
+        /* The pick card (v0.5.18): what the clicker WILL be, said while you
+           are still choosing. Never interactive — it must not steal the
+           hover it describes. */
+        .pickcard {
+            position: fixed; pointer-events: none; display: none;
+            max-width: 340px; background: #0f0f0f; color: #cfcfd6;
+            border: 1px solid #ffd700; border-radius: 6px; padding: 7px 10px;
+            font-family: monospace; font-size: 12px; line-height: 1.45;
+            box-shadow: 0 2px 10px rgba(0,0,0,.5); z-index: 2;
+        }
+        .pickcard .h { display: flex; gap: 10px; align-items: baseline; }
+        .pickcard .h b { color: #fff; font-weight: 700; overflow: hidden;
+                         text-overflow: ellipsis; white-space: nowrap; }
+        .pickcard .sel { margin-left: auto; color: #7a7a86; white-space: nowrap; }
+        .pickcard .l { padding-left: 1.6em; overflow-wrap: anywhere; }
+        .pickcard .warn { color: #ffa502; }
+        .pickcard .ok { color: #2ed573; }
+        .pickcard .foot { color: #55555f; font-size: 11px; margin-top: 3px; padding-left: 1.6em; }
+        .pickhint {
+            position: fixed; top: 12px; left: 50%; transform: translateX(-50%);
+            background: #0f0f0f; color: #ffd700; border: 1px solid #ffd700;
+            border-radius: 6px; padding: 6px 14px; font-family: monospace;
+            font-size: 12px; display: none; box-shadow: 0 2px 10px rgba(0,0,0,.5);
+        }
+    `;
+    root.appendChild(style);
+
+    // Faint golden outline on EVERYTHING while picking. Outline, not border:
+    // zero layout cost, one stylesheet, instantly reversible.
+    const pickStyle = document.createElement("style");
+    pickStyle.textContent =
+        // The crosshair goes on the page, not on every element (0.5.20). On
+        // every element it hid the cursor:pointer that tells a control from
+        // its surroundings, and reading that cursor then meant lifting the
+        // crosshair — a restyle of the whole page per hovered node, 13ms
+        // median and 141ms worst on the real Cookie Clicker, enough to make
+        // pick mode look like it had crashed (Magnus, 2026-09-24). Now a
+        // control shows its own hand while you pick, which is information,
+        // and the snap reads it for free.
+        "html.mt-picking, html.mt-picking body { cursor: crosshair !important; }\n" +
+        "html.mt-picking body * { outline: 1px solid rgba(255,215,0,.35) !important; }";
+
+    const hibox = document.createElement("div");
+    hibox.className = "hibox";
+    root.appendChild(hibox);
+
+    const pickCard = document.createElement("div");
+    pickCard.className = "pickcard";
+    root.appendChild(pickCard);
+
+    const pickHint = document.createElement("div");
+    pickHint.className = "pickhint";
+    pickHint.textContent = "🖱 pick an element to auto-click — Alt: the exact element · Esc to cancel";
+    root.appendChild(pickHint);
+
+    // ── State ───────────────────────────────────────────────────────────────
+    const clickers = new Map();     // id → clicker
+    let nextId = 1;
+    let lastCtx = { x: 40, y: 40 }; // last right-click, page coords
+    let picking = false;
+
+    // ── Orphans (v0.5.19) ───────────────────────────────────────────────────
+    // Reloading or removing the extension does not unload this script from
+    // pages already open. It stays, cut off: its clickers kept CLICKING, and
+    // nothing could reach them — the popup's STOP ALL talks to a script that
+    // no longer exists — while every save threw "Extension context
+    // invalidated" (Magnus, 2026-09-24: errors on Load unpacked, clickers
+    // cleared by hand one by one; reproduced over CDP, 15 → 17 clicks after
+    // the reload). A clicker nobody can stop is the one failure this tool
+    // exists to never have.
+    //
+    // So an orphan retires itself: timers stop, widgets go, and the world is
+    // released so a fresh copy can load. Three ways it finds out:
+    //  - every tick and every click asks, so a running orphan stops within
+    //    one interval whatever else happens;
+    //  - every touch of its UI asks, so nothing stale can be operated;
+    //  - a held port (Magnus: "forcing connector purges?"), opened only once
+    //    there are clickers. Its drop means "the extension is gone" OR "the
+    //    worker went idle" — MV3 workers nap — so a drop only retires when
+    //    the extension id is gone too, and is otherwise just forgotten.
+    let retired = false, lifePort = null;
+    function alive() {
+        if (!hasChrome) return true;
+        try { return !!chrome.runtime.id; } catch (_) { return false; }
+    }
+    function retire() {
+        if (retired) return;
+        retired = true;
+        for (const c of clickers.values()) {
+            c.running = false;
+            clearTimeout(c.timer); c.timer = null;
+            if (c.graceTimer) { clearInterval(c.graceTimer); c.graceTimer = null; }
+        }
+        clickers.clear();
+        clearTimeout(saveTimer); clearTimeout(badgeTimer);
+        if (picking) exitPickMode();
+        host.remove();
+        pickStyle.remove();
+        window.__MT_LOADED = false;     // a fresh copy may load in this world
+    }
+    function stillHere() {
+        if (retired) return false;
+        if (alive()) return true;
+        retire();
+        return false;
+    }
+    function holdLife() {
+        if (lifePort || !hasChrome || retired || !chrome.runtime.connect) return;
+        try {
+            lifePort = chrome.runtime.connect({ name: "mt-life" });
+            lifePort.onDisconnect.addListener(() => {
+                void chrome.runtime.lastError;
+                lifePort = null;
+                if (!alive()) retire();
+            });
+        } catch (_) { stillHere(); }
+    }
+    // The new copy's delivery asks the old one first (background deliver()).
+    window.__MT_SWEEP = () => { stillHere(); return retired; };
+
+    document.addEventListener("contextmenu", (e) => {
+        if (!stillHere()) return;
+        if (e.target === host) return;
+        lastCtx = { x: e.pageX, y: e.pageY };
+    }, true);
+
+    // ── Element fingerprinting & re-finding (self-healing, v0.5) ────────────
+    // Doctrine ported from the YT-Tuner self-healing module:
+    //  - corrections are COMMITTED: when the stored selector dies and a
+    //    successor is proven, the fingerprint is rewritten and persisted —
+    //    the next session starts healed instead of re-deriving (or
+    //    failing) the same drift;
+    //  - the original anchor survives as fp0 — corrections overlay the
+    //    baseline, they never destroy it; if the page A/B-flips back, the
+    //    baseline is tried and the live fingerprint reverts;
+    //  - rebinding demands INDEPENDENT AGREEMENT: score ≥ 2 across the
+    //    id / link-path / text (unique text is decisive) / classes / position
+    //    facets, no ties. First-match text search alone could grab the
+    //    wrong twin — no rebinding on a guess.
+    //
+    // A standing caveat on the last two facets, written down 2026-08-16 after
+    // reading a Facebook X-ray: classes and position are the WEAK facets, and
+    // on a compiled DOM they are not merely weak but non-identifying. Atomic
+    // CSS (StyleX, Emotion, CSS Modules) makes a class a style property shared
+    // by thousands of elements; an infinite feed makes a position a slot that
+    // gets refilled. Both then read as agreement while carrying no identity,
+    // and 1 + 1 reaches the threshold. The tie check is what stands between
+    // that and a silent retarget, and it holds only while more than one
+    // candidate is nearby. This is why the link-path facet was added: it puts
+    // a real identifier back on pages that otherwise offer none.
+    // Ids nobody wrote. A framework mints these per render: React useId,
+    // Ember's counter, UUIDs, numbered mount points. After a re-render the
+    // same id can sit on a DIFFERENT element, so trusting one as a name is a
+    // silent retarget (found 2026-09-23, test/generated-id-harness.html: a
+    // picked "Save" clicked "Delete" once React handed its :r3: to the next
+    // button). Shapes carried over from the Inspector, which knew them first,
+    // as step 1 of its retirement (ROADMAP). Unlike classes (see F6 below),
+    // shape IS the right instrument here: an id is always unique in the
+    // document, so counting can't tell a declared name from a minted one.
+    const GENERATED_ID = [
+        /^:r[0-9a-z]+:?$/i,                     // React useId
+        /^ember\d+$/i,                          // Ember
+        /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}/i, // a UUID
+        /_\d+_\d+/,                             // a numbered mount point
+        /^[0-9a-f]{12,}$/i,                     // a long hex hash
+        /\d{5,}/,                               // a counter or timestamp
+    ];
+    function authorId(id) {
+        return id && !GENERATED_ID.some(re => re.test(id)) ? id : null;
+    }
+
+    // The nearest minted id at or above el, below the first author id (the
+    // path is rooted there, so nothing above it matters). cssPath skips it,
+    // but it is not thrown away: it is the fingerprint's reload tripwire. A
+    // mount id that changed means a new render, and across a render a
+    // structural path that still resolves proves only that SOMETHING sits in
+    // that slot. Before 2026-09-23 the path itself died with the mount id and
+    // forced the strict heal rules (F6) by accident; this keeps that on purpose.
+    function mintedAnchor(el) {
+        for (let n = el; n && n.nodeType === 1 && n !== document.body; n = n.parentElement) {
+            if (!n.id) continue;
+            if (authorId(n.id)) return null;
+            return n.id;
+        }
+        return null;
+    }
+    function tripped(fp, el) {
+        if (!fp.gen || !el) return false;
+        const g = document.getElementById(fp.gen);
+        return !g || !g.contains(el);
+    }
+
+    function cssPath(el) {
+        const parts = [];
+        let node = el;
+        while (node && node.nodeType === 1 && node !== document.body) {
+            let part = node.tagName.toLowerCase();
+            if (authorId(node.id)) { parts.unshift(part + "#" + CSS.escape(node.id)); break; }
+            const parent = node.parentElement;
+            if (parent) {
+                const same = [...parent.children].filter(c => c.tagName === node.tagName);
+                if (same.length > 1) part += `:nth-of-type(${same.indexOf(node) + 1})`;
+            }
+            parts.unshift(part);
+            node = node.parentElement;
+        }
+        return parts.join(" > ");
+    }
+
+    // The shadow roots an element sits inside, outermost first, each named by
+    // its host's path within the tree that holds it. cssPath stops at a root's
+    // edge, so without this an element behind a shadow root had a path that
+    // resolved in no tree we searched, and a rebuilt control there could never
+    // be found again (museum exhibit 03, 2026-09-24). null in the document.
+    function hostsOf(el) {
+        const hosts = [];
+        let root = el.getRootNode();
+        while (root instanceof ShadowRoot) {
+            hosts.unshift(cssPath(root.host));
+            root = root.host.getRootNode();
+        }
+        return hosts.length ? hosts : null;
+    }
+    // The tree to search for fp: the document, or the open root its hosts
+    // lead to. null when the way in is gone or closed, and then nothing is
+    // found, which is the truth: the room is shut, not empty.
+    function scopeOf(fp) {
+        let root = document;
+        for (const css of fp.hosts || []) {
+            let host = null;
+            try { host = root.querySelector(css); } catch (_) { /* stale path */ }
+            if (!host || !host.shadowRoot) return null;
+            root = host.shadowRoot;
+        }
+        return root;
+    }
+
+    // An explicitly stable token: something the page author wrote down as
+    // this element's name. Not text, not classes, not position — those are
+    // state, and state changing is not identity changing.
+    function tokenOf(el) {
+        return authorId(el.id) || el.getAttribute("data-testid") || null;
+    }
+    function tokenOfFp(fp) { return authorId(fp.id) || fp.tid || null; }
+
+    // The link this element sits inside, reduced to origin + path (v0.5.3).
+    //
+    // Why this facet exists: on an app that compiles its DOM there is often
+    // NOTHING else. Facebook gives a clicked name no id, no data-testid, a
+    // css path 53 levels deep rooted on a per-load mount id, and classes that
+    // are StyleX atoms — one CSS property each, shared by thousands of
+    // unrelated elements, so stable and completely non-identifying. What it
+    // does give is the profile path in the href, and that survives everything,
+    // because a URL is the one part of the page the site does not control
+    // unilaterally: it is a contract with the open web.
+    //
+    // The query string is dropped on purpose. Facebook hangs __cft__ and
+    // __tn__ blobs off every feed link and they are regenerated per render;
+    // keeping them would make the facet never match. Same for utm_* and click
+    // ids anywhere else. The path is the identity; the query is the occasion.
+    function hrefPathOf(el) {
+        const a = el && el.closest ? el.closest("a[href]") : null;
+        if (!a) return null;
+        try {
+            const u = new URL(a.href);
+            if (!/^https?:$/.test(u.protocol)) return null;   // mailto:, blob: — not identity
+            return u.origin + u.pathname.replace(/\/+$/, "");
+        } catch (_) { return null; }
+    }
+
+    // ── Navigation intent (v0.5.8) ──────────────────────────────────────────
+    // Magnus, 2026-08-21, after the exit-loop trap: warn at PICK time about an
+    // element whose click takes the page away, and treat it differently when
+    // it does. The trap detector added in 0.5.6 is the cure — it catches a
+    // loop after it has sprung once. This is the prevention, and the two are
+    // complementary rather than redundant: this one reads the DOM and is
+    // therefore certain but partial; that one reads behaviour and is therefore
+    // total but retrospective.
+    //
+    // What is NOT detectable here, and why the runtime detector stays: a plain
+    // <div onclick="location.href=…">, an SPA router bound to a listener, any
+    // handler at all. There is no way to ask an element what its listeners do.
+    // So this is a warning system that catches the common shapes, never a
+    // guarantee, and it must not be described as one anywhere in the UI.
+    //
+    // `guard` is the question that actually matters, and it is not "does this
+    // navigate" but "is REPEATING this click destructive". A same-document
+    // fragment jump navigates and is harmless at 10Hz. A mailto: opens a mail
+    // composer and is catastrophic at 10Hz without navigating anywhere at all.
+    function navIntent(el) {
+        if (!el || !el.closest) return null;
+
+        const a = el.closest("a[href]");
+        if (a) {
+            const raw = a.getAttribute("href") || "";
+            // Runs script, goes nowhere. `download` saves the target instead
+            // of visiting it, so the document survives.
+            if (/^javascript:/i.test(raw)) return null;
+            if (a.hasAttribute("download")) return null;
+            const target = (a.getAttribute("target") || "").toLowerCase();
+            // Fragment-only, decided from the RAW attribute and decided
+            // FIRST. Resolving it and comparing URLs looks tidier and is
+            // wrong twice: the scheme gate below claims it on file:// and
+            // about: pages, and href="#" resolves to a URL indistinguishable
+            // from href="" — which is a RELOAD, and does leave. The attribute
+            // still knows the difference; the resolved URL has forgotten it.
+            if (raw.startsWith("#") && (!target || target === "_self"))
+                return { kind: "anchor", to: raw, guard: false };
+            let u;
+            try { u = new URL(a.href, location.href); } catch (_) { return null; }
+            if (!/^https?:$/.test(u.protocol))
+                return { kind: "handler", to: u.protocol.replace(":", ""), guard: true };
+            if (target && target !== "_self")
+                return { kind: "newtab", to: u.href, guard: true };
+            return { kind: "link", to: u.href, guard: true };
+        }
+
+        // A <button> with NO type attribute inside a form is a SUBMIT button.
+        // That default is the one everyone forgets, and it navigates.
+        const ctl = el.closest("button, input");
+        const form = ctl && ctl.closest("form");
+        if (ctl && form) {
+            const t = (ctl.getAttribute("type") || "").toLowerCase();
+            const submits = (ctl.tagName === "BUTTON" && (t === "submit" || t === ""))
+                         || (ctl.tagName === "INPUT" && (t === "submit" || t === "image"));
+            if (submits) {
+                const ft = (form.getAttribute("target") || "").toLowerCase();
+                let to = location.href;
+                try {
+                    to = new URL(form.getAttribute("action") || location.href,
+                                 location.href).href;
+                } catch (_) { /* keep the current URL as the honest default */ }
+                return { kind: ft && ft !== "_self" ? "newtab" : "submit", to, guard: true };
+            }
+        }
+        return null;
+    }
+
+    // Said the way it will be read, not the way it is stored.
+    function navSentence(n) {
+        if (!n) return "";
+        if (n.kind === "anchor") return `jumps to ${n.to} on this page`;
+        if (n.kind === "handler") return `hands off to your ${n.to}: handler`;
+        if (n.kind === "newtab")  return `opens ${n.to} in a new tab`;
+        if (n.kind === "submit")  return `submits this form to ${n.to}`;
+        return `navigates to ${n.to}`;
+    }
+
+    // ── Aim: what a dropped pin binds to (v0.5.16) ──────────────────────────
+    // Until 0.5.16 "Place Clicker-Icon" always meant a page coordinate, and
+    // a page coordinate is wrong the moment the window is resized: the game
+    // moves, the pin does not (Magnus, Cookie Clicker, 2026-09-24). His rule:
+    // if what you are placing it on is an element, anchor to the element; if
+    // not, to the location. Every point is on SOME element, so the working
+    // question is whether that element names anything. Three answers:
+    //
+    //   a control  → an element clicker, with everything that carries: it is
+    //                re-found, it knows its row, it refuses strangers;
+    //   a surface  → still a point, but pinned to the surface under it, so a
+    //                canvas that is rescaled or moved keeps the pin on the
+    //                same spot of the game;
+    //   the page   → the plain coordinate it always was.
+    //
+    // Never silently: the panel says which it chose and offers the other.
+    const CONTROL_SEL = "a[href], button, input, select, textarea, label, summary, " +
+        "[role=button], [role=link], [role=tab], [role=menuitem], [role=checkbox], " +
+        "[role=switch], [role=option], [onclick]";
+    // These scale their content with their box, so a spot on them is a
+    // FRACTION of the box. A layout box does not — text flows from its top
+    // left — so a spot on one is an offset in pixels from that corner.
+    const MEDIA = /^(CANVAS|VIDEO|IFRAME|SVG|IMG|EMBED|OBJECT)$/;
+
+    // A "control" a quarter of the viewport in area is a region with a
+    // handler, and binding to it says nothing a pin on it would not.
+    function tooBig(el) {
+        const r = el.getBoundingClientRect();
+        return r.width < 1 || r.height < 1 || r.width * r.height > innerWidth * innerHeight / 4;
+    }
+    function controlAt(el) {
+        if (!el || !el.closest || el === document.body || el === document.documentElement) return null;
+        // 1. Declared controls: a tag or role that says "I am clickable".
+        const ctl = el.closest(CONTROL_SEL);
+        if (ctl && ctl !== document.body && !tooBig(ctl)) return ctl;
+        // 2. Undeclared ones, which is most of an idle game: a <div> with a
+        //    listener. There is no asking an element for its listeners, but
+        //    the author who made it clickable nearly always gave it
+        //    cursor:pointer, and cursor is INHERITED — so the element that
+        //    set it is the top of the run, and that is the control.
+        let n = el, top = null;
+        while (n && n.nodeType === 1 && n !== document.body &&
+               getComputedStyle(n).cursor === "pointer") { top = n; n = n.parentElement; }
+        if (top && !tooBig(top)) return top;
+        // Deliberately NOT: "something the author named". A first cut took an
+        // id nearby as a control, and the harness showed the cost at once — a
+        // canvas#game became an element clicker, and element clickers click
+        // the CENTRE, so a pin dropped a quarter of the way across the game
+        // clicked the middle of it. A name says an element can be found
+        // again, not that it can be clicked. Named surfaces are still pinned
+        // to, and still followed, just as surfaces.
+        return null;
+    }
+    // The smallest box around the spot that is not the control itself: the
+    // nearest media element if there is one, else the nearest box big enough
+    // to aim inside. body and html are the page, not a surface.
+    function surfaceAt(el) {
+        const ctl = controlAt(el);
+        const from = ctl ? ctl.parentElement : el;
+        const page = n => !n || n.nodeType !== 1 || n === document.body || n === document.documentElement;
+        for (let n = from; !page(n); n = n.parentElement)
+            if (MEDIA.test(n.tagName.toUpperCase())) return n;
+        for (let n = from; !page(n); n = n.parentElement) {
+            const r = n.getBoundingClientRect();
+            if (r.width >= 40 && r.height >= 40) return n;
+        }
+        return null;
+    }
+    function relOf(el, px, py) {
+        const r = el.getBoundingClientRect();
+        const x0 = r.left + window.scrollX, y0 = r.top + window.scrollY;
+        if (MEDIA.test(el.tagName.toUpperCase()) && r.width && r.height)
+            return { fx: (px - x0) / r.width, fy: (py - y0) / r.height };
+        return { dx: px - x0, dy: py - y0 };
+    }
+    function absOf(el, rel) {
+        const r = el.getBoundingClientRect();
+        const x0 = r.left + window.scrollX, y0 = r.top + window.scrollY;
+        return rel.fx != null
+            ? { x: x0 + rel.fx * r.width, y: y0 + rel.fy * r.height }
+            : { x: x0 + rel.dx, y: y0 + rel.dy };
+    }
+    // prefer "thing" (the default) or "spot" (the panel's switch).
+    function aimAt(x, y, prefer) {
+        const hit = resolvePointTarget({ x, y });
+        const el = hit && hit.el;
+        if (el && prefer !== "spot") {
+            const ctl = controlAt(el);
+            if (ctl) return { mode: "element", el: ctl, fp: fingerprint(ctl),
+                              rel: relOf(ctl, x, y), nav: navIntent(ctl) };
+        }
+        const nav = el ? navIntent(el) : null;
+        const sf = el && surfaceAt(el);
+        if (sf) return { mode: "point", pinEl: sf, pin: fingerprint(sf), rel: relOf(sf, x, y), nav };
+        return { mode: "point", nav };
+    }
+    // What the icon (and, for a pinned point, the click) is carried by.
+    function carrier(c) {
+        if (c.mode === "element") {
+            if (c.el && c.el.isConnected) return c.el;
+            // A paused clicker has not resolved its element yet — every one
+            // restored after a reload is paused — and until 0.5.19 its icon
+            // therefore never moved: a resize left it at its old page
+            // coordinates, and shrinking the window pushed the store-column
+            // ones off-screen, where they looked despawned (Magnus,
+            // 2026-09-24; reproduced on the real game). Look it up for
+            // POSITION only: nothing is committed, no heal is counted, and
+            // the click path still re-proves it (reanchor) before acting.
+            // The acts-on veto applies here too — an icon must not walk
+            // over to a row it would refuse to click.
+            //
+            // And only a CONFIRMED lookup counts (0.5.20): the stored path
+            // still resolves to it, or its own name does. A heal is a guess,
+            // and guesses by old, weak fingerprints put several restored
+            // icons on the same element, stacked at the left of the page
+            // (Magnus, 2026-09-24). A guessed icon moves nothing; it waits
+            // for the click path, which proves or refuses properly.
+            return c.fp ? confirmedEl(c.fp) : null;
+        }
+        if (!c.pin) return null;
+        if (!c.pinEl || !c.pinEl.isConnected) c.pinEl = confirmedEl(c.pin);
+        return c.pinEl;
+    }
+    function confirmedEl(fp) {
+        const r = refindScored(fp);
+        return r.el && !r.healed && ctxVerdict(fp, r.el) >= 0 &&
+               nameVerdict(fp, r.el) >= 0 ? r.el : null;
+    }
+    // Move the pin with what carries it. Cheap when nothing moved.
+    function follow(c) {
+        const k = c.rel && carrier(c);
+        if (!k) return;
+        const p = absOf(k, c.rel);
+        if (Math.abs(p.x - c.x) < 0.5 && Math.abs(p.y - c.y) < 0.5) return;
+        c.x = p.x; c.y = p.y;
+        if (c.widget) { c.widget.style.left = c.x + "px"; c.widget.style.top = c.y + "px"; }
+    }
+    // Apply an aim to a clicker, replacing what it was aimed at. Identity
+    // history belongs to the old target, so it goes with it.
+    function applyAim(c, a) {
+        c.mode = a.mode;
+        c.fp = a.fp || null;
+        c.fp0 = a.fp ? JSON.parse(JSON.stringify(a.fp)) : null;
+        c.el = a.el || null;
+        c.pin = a.pin || null; c.pinEl = a.pinEl || null;
+        c.rel = a.rel || null;
+        c.nav = a.nav || null; c.navGuard = !!(a.nav && a.nav.guard);
+        c.heals = 0; c.trust = null; c.ring = null; c.ringFull = null;
+        setBaseline(c, c.el);
+    }
+    // Plain words for the surface a pin sits on.
+    function describeSurface(c) {
+        const f = c.pin || {};
+        const name = f.id ? `#${f.id}` : f.text ? `"${f.text}"` : "";
+        const tag = (f.tag || "box").toLowerCase();
+        const where = c.rel && c.rel.fx != null
+            ? `${Math.round(c.rel.fx * 100)}% across, ${Math.round(c.rel.fy * 100)}% down`
+            : c.rel ? `${Math.round(c.rel.dx)}px in, ${Math.round(c.rel.dy)}px down` : "";
+        return `${where} the ${tag}${name ? " " + name : ""}`;
+    }
+
+    // ── What a control acts on (M1–M3, v0.5.15) ─────────────────────────────
+    // Every other facet describes the control's FACE: its id, its words, its
+    // classes, its link, its seat. None of them notices when the face stays
+    // and the thing behind it changes, and the museum found three ways that
+    // happens: a virtual list repaints Alpha's row as Delta around the same
+    // button (M1), a route change renders another post's identical Reply
+    // (M2), and the one remaining Delete after its twin's row is removed is
+    // "unique" only by subtraction (M3). In all three the user did not pick a
+    // Delete button. They picked Alpha's.
+    //
+    // The item is the nearest ancestor that says something the control does
+    // not. What it says is read from its TITLE SLOT: the first letter-bearing
+    // text outside the control and outside any other control. First, not
+    // all, because rows mix a name with state ("Carrots · Harvest ready!"),
+    // and state changing is not the item changing; name-first is the common
+    // layout. Digits are dropped, because on an idle game the row IS its
+    // counts, and a clicker that stopped every time "owned: 5" became 6 would
+    // be worse than none. That costs one thing, said plainly: rows named only
+    // by a number ("Invoice 1041" / "Invoice 1042") look alike to this facet.
+    //
+    // Found too far up, it is a page region rather than an item, and a region
+    // says nothing about which item — so a large ancestor yields no context,
+    // and no context is neutral: the facet then neither helps nor vetoes.
+    //
+    // A title is never the text of a PEER. When the control is a link, other
+    // links' words are other controls, not its item's name: without this, a
+    // row of bare links climbs to the list and names every link after
+    // whichever sits first in it (the identity harness's property test found
+    // that on the second run — every lineage agreed with the original about
+    // an "item" that was the whole arena, and trust stopped decaying).
+    const CTX_LEVELS = 5, CTX_REGION_CHARS = 600;
+    const NUMBER_WORDS = new RegExp("\\d[\\d.,\\s]*(?:" + [
+        "thousand", "million", "billion", "trillion", "quadrillion", "quintillion",
+        "sextillion", "septillion", "octillion", "nonillion", "decillion",
+        "undecillion", "duodecillion", "tredecillion", "quattuordecillion",
+        "quindecillion", "sexdecillion", "septendecillion", "octodecillion",
+        "novemdecillion", "vigintillion",
+        "k", "m", "b", "t", "qa", "qi", "sx", "sp", "oc", "no", "dc", "mn", "bn", "tn"
+    ].join("|") + ")(?![\\p{L}])", "giu");
+    const CTX_SKIP = "button, select, textarea, option, script, style, [role=button]";
+    // What an element says, as one string per meaning: "Café" typed
+    // precomposed and "Cafe" + U+0301 are one label in two spellings
+    // (canonical equivalence). Look-alikes from other scripts stay distinct;
+    // no normalisation form joins them, and none should.
+    const words = (s) => String(s).normalize("NFC");
+    const wordsOf = (el) => words((el.textContent || "").trim()).slice(0, 60);
+
+    // A direct aria-label says which action a control claims to be. It is
+    // not proof the page will honour that claim, and it never earns a re-find
+    // on its own. But "Preview invoice" changing to "Send invoice" vetoes
+    // even a unique visible "Continue" (Museum 13). Follow only the DIRECT
+    // attribute here: aria-labelledby can point at a live counter (Cookie
+    // Clicker's big cookie), and freezing its words would stop a good clicker
+    // as the count changes. Keep the full claim, not a shared prefix.
+    function ariaLabelOf(el) {
+        const label = el.getAttribute("aria-label");
+        return label && label.trim() ? words(label.trim().replace(/\s+/g, " ")) : null;
+    }
+    function nameVerdict(fp, el) {
+        const now = ariaLabelOf(el);
+        // An old stored fingerprint has no evidence about a direct label.
+        // If the current button has one, require a fresh pick instead of
+        // blessing a possible Send as the old Preview. Unlabelled controls
+        // keep working; new fingerprints record null explicitly.
+        if (!Object.prototype.hasOwnProperty.call(fp, "ariaLabel"))
+            return now ? -1 : 0;
+        const was = fp.ariaLabel ? words(fp.ariaLabel) : null;
+        return was === now ? (was ? 1 : 0) : -1;
+    }
+    function needsNameRepick(fp) {
+        if (!fp || Object.prototype.hasOwnProperty.call(fp, "ariaLabel")) return false;
+        try {
+            const slot = document.querySelector(fp.css);
+            return !!slot && slot.tagName === fp.tag && !!ariaLabelOf(slot);
+        } catch (_) { return false; }
+    }
+
+    function contextOf(el) {
+        if (!el || !el.parentElement) return null;
+        const peers = /^(A|INPUT)$/.test(el.tagName)
+            ? CTX_SKIP + ", " + el.tagName.toLowerCase() : CTX_SKIP;
+        let a = el.parentElement;
+        for (let i = 0; i < CTX_LEVELS && a && a !== document.body &&
+                        a !== document.documentElement; i++, a = a.parentElement) {
+            if (a === host) return null;
+            const w = document.createTreeWalker(a, NodeFilter.SHOW_TEXT);
+            let prev = "";
+            for (let t = w.nextNode(); t; t = w.nextNode()) {
+                if (el.contains(t)) continue;
+                const p = t.parentElement;
+                const skip = p && p.closest(peers);
+                if (skip && skip !== a && a.contains(skip)) continue;
+                const own = t.nodeValue.normalize("NFC").trim();
+                if (!own) continue;
+                // A number is often split across elements —
+                // Cookie Clicker writes <span>10.000</span> million cookies —
+                // so a leaf that follows a digit is read together with it.
+                const raw = /\d$/.test(prev) ? prev + " " + own : own;
+                prev = own;
+                if (!/\p{L}/u.test(raw)) continue;
+                if ((a.textContent || "").length > CTX_REGION_CHARS) return null;
+                // Letters only: digits and punctuation go in the same stroke.
+                // But a number is not only its digits. Cookie Clicker's big
+                // cookie sits under the counter "10 million cookies", which
+                // becomes "1.2 billion cookies": strip digits alone and the
+                // magnitude word is left behind to change, so the cookie read
+                // as a new item at every order of magnitude and the clicker
+                // stopped (Magnus, 2026-09-24; reproduced on the real game).
+                // A magnitude word counts as part of the number only when a
+                // digit comes right before it — "Million Dollar Baby" keeps
+                // its name.
+                const key = raw.toLowerCase().replace(NUMBER_WORDS, " ")
+                               .replace(/[^\p{L}]+/gu, " ").trim().slice(0, 60);
+                // Nothing left but a number: that leaf was state, not a
+                // name. Keep looking.
+                if (!key) continue;
+                return { key, said: raw.slice(0, 60) };
+            }
+        }
+        return null;
+    }
+    // -1 disagrees, 0 cannot say, 1 agrees. Disagreement is a veto wherever
+    // it is asked: no facet of the face outvotes a changed item.
+    function ctxVerdict(fp, el) {
+        if (!fp.ctx) return 0;
+        const now = contextOf(el);
+        if (!now) return 0;
+        return now.key === fp.ctx ? 1 : -1;
+    }
+
+    function fingerprint(el) {
+        const r = el.getBoundingClientRect();
+        const ctx = contextOf(el);
+        return {
+            css: cssPath(el),
+            hosts: hostsOf(el),
+            gen: mintedAnchor(el),
+            ctx: ctx ? ctx.key : null,
+            ctxSaid: ctx ? ctx.said : null,
+            tag: el.tagName,
+            id: authorId(el.id),
+            tid: el.getAttribute("data-testid") || null,
+            hpath: hrefPathOf(el),
+            text: wordsOf(el),
+            ariaLabel: ariaLabelOf(el),
+            classes: [...el.classList].slice(0, 6).sort(),
+            cx: Math.round(r.left + r.width / 2 + window.scrollX),
+            cy: Math.round(r.top + r.height / 2 + window.scrollY)
+        };
+    }
+
+    const HEAL_NEAR_PX = 160;   // "same place" radius for the position facet
+
+    // ── Class selectivity (F6, v0.5.4) ──────────────────────────────────────
+    // A class used to be worth a flat 1 point. That silently assumed class
+    // names are NAMES. Under atomic CSS they are style declarations — one
+    // property each, shared by every element that happens to have it — so the
+    // facet awarded its point to hundreds of candidates at once and stopped
+    // distinguishing anything. Paired with position, which on a feed is a slot
+    // rather than an identity, two non-identifying facets summed to the accept
+    // threshold and the scorer retargeted onto strangers.
+    //
+    // The first fix drafted for this matched class names against a table of
+    // compiler signatures (StyleX, Emotion, CSS Modules). That was the wrong
+    // instrument, and testing it said so: Facebook's own `html-span` is not a
+    // hash, it is a perfectly ordinary name — worn by thousands of elements.
+    // Shape does not tell you whether a class identifies anything.
+    //
+    // COUNTING DOES. How many elements a class set actually matches is one
+    // querySelectorAll, exact, and framework-agnostic — it needs no table and
+    // will still be right for whatever compiles the DOM in five years.
+    const CLASS_CROWD = 25;     // beyond this the set is a style, not a name
+
+    function classSelectivity(fp) {
+        if (!fp.classes || !fp.classes.length) return { n: 0, pts: 0 };
+        let n;
+        try {
+            const sel = fp.tag + fp.classes.map(cl => "." + CSS.escape(cl)).join("");
+            n = (scopeOf(fp) || document).querySelectorAll(sel).length;
+        } catch (_) { return { n: 0, pts: 0 }; }
+        // Never worth more than corroboration, however selective it looks.
+        // A first cut awarded 2 for a set matching exactly one element, on the
+        // reasoning that picking out one thing is what an id does. The harness
+        // killed it in two places, and the distinction it was missing is the
+        // whole point: an id is DECLARED unique by the author, a class set is
+        // merely OBSERVED unique in this document at this moment — true until
+        // a second save button ships. Coincidence is not a name.
+        if (n === 0 || n > CLASS_CROWD) return { n, pts: 0 };
+        return { n, pts: 1 };
+    }
+
+    function refindScored(fp) {
+        // The fast path is a privilege earned by explicit identity, not a
+        // right of structural coincidence (F1, resolved 2026-07-23). A CSS
+        // path resolving to the right TAG proves only that some element
+        // occupies that slot — when a page swaps a different button into the
+        // same position, trusting it is a silent retarget, which doctrine 1
+        // forbids. So: token match may short-circuit; nothing else may.
+        const root = scopeOf(fp);
+        if (!root) return { el: null, healed: false, unproven: false };
+        let resolved = null;
+        try {
+            const el = root.querySelector(fp.css);
+            if (el && el.tagName === fp.tag) resolved = el;
+        } catch (_) { /* stale path with invalid syntax — fall through */ }
+        // The minted id it was taken under has gone or moved: a new render.
+        // The path may still resolve, but only to a slot, so it earns no
+        // confirmation. The strict heal rules decide.
+        if (tripped(fp, resolved)) resolved = null;
+        // The slot's occupant now belongs to a different item (M1): it earns
+        // no confirmation, and — below — no candidacy either.
+        if (resolved && (ctxVerdict(fp, resolved) < 0 || nameVerdict(fp, resolved) < 0))
+            resolved = null;
+        const want = tokenOfFp(fp);
+        if (resolved && want && tokenOf(resolved) === want)
+            return { el: resolved, healed: false };
+        // No token, or the token disagrees: the element is a ROLE, and a role
+        // is re-proven every time it is resolved, never assumed.
+
+        // The selector is dead. Gather candidates and score them by facets
+        // that fail independently. Older stored fingerprints may lack
+        // classes/cx (pre-v0.5) or hpath (pre-v0.5.3) — a missing facet simply
+        // contributes nothing, and the next reanchor writes it in.
+        const score = new Map();
+        const add = (el, pts) => {
+            if (el && el.tagName === fp.tag)
+                score.set(el, (score.get(el) || 0) + pts);
+        };
+        // Facets divide into two kinds, and the split is the whole of F6.
+        // IDENTIFYING facets say something about WHICH element this is — an
+        // id, the link it sits in, the words it carries, a class set that
+        // picks out exactly one thing. PLACEMENT facets say only where it sits
+        // or what it looks like: position, and a class set worn by a crowd.
+        // Placement corroborates; it must never carry an accept by itself.
+        const identified = new Set();
+        const addNamed = (el, pts) => {
+            if (el && el.tagName === fp.tag) { identified.add(el); add(el, pts); }
+        };
+        if (authorId(fp.id)) addNamed(root.getElementById(fp.id), 2);   // ids are strong
+        if (fp.text) {
+            const tmatch = [];
+            for (const el of root.querySelectorAll(fp.tag))
+                if (wordsOf(el) === words(fp.text)) {
+                    // Identifying even when duplicated: text is what the
+                    // element SAYS. Two buttons reading "Save" are still two
+                    // Save buttons, and the tie check handles the ambiguity.
+                    addNamed(el, 1);
+                    tmatch.push(el);
+                }
+            // A UNIQUE text match is decisive (3 total): "the only button
+            // saying Pay now" is what the user meant by picking it, and
+            // v0.1's re-find promise (same tag+text, new identity, new
+            // location) rests on it. It must OUTRANK the circumstantial
+            // pair — a same-class sibling sitting nearby scores 2, and a
+            // tie there would strand the true successor. Duplicated text
+            // stays weak: twins need another facet to break the tie.
+            if (tmatch.length === 1) add(tmatch[0], 2);
+        }
+        if (fp.classes && fp.classes.length) {
+            try {
+                const sel = fp.tag + fp.classes.map(cl => "." + CSS.escape(cl)).join("");
+                for (const el of root.querySelectorAll(sel)) add(el, 0);
+            } catch (_) { /* unusable class names */ }
+        }
+        // Candidates from the link path: the element we want may have moved
+        // anywhere in the document, but it is still inside the link to the
+        // same place. Registered at 0 — being in the right link makes you a
+        // candidate; the award comes in the scoring pass below.
+        if (fp.hpath) {
+            for (const a of root.querySelectorAll("a[href]")) {
+                if (hrefPathOf(a) !== fp.hpath) continue;
+                add(a, 0);
+                for (const el of a.querySelectorAll(fp.tag)) add(el, 0);
+            }
+        }
+        const csel = classSelectivity(fp);
+        for (const el of [...score.keys()]) {
+            // What it acts on comes first, because it can end the question.
+            // Disagreement removes the candidate outright — the sole surviving
+            // Delete of M3 is not Draft's, however unique its text has become.
+            // Agreement is worth 1 and is NOT identifying, and the harness
+            // said why on the first run (compiled-dom F): the item names WHOSE
+            // control, never WHICH. A post's second icon agrees about the post
+            // exactly as well as its first. So the item breaks ties between
+            // twins that the face already names — among ten Deletes, the one
+            // in Alpha's row — and it can never carry a heal by itself.
+            const cv = ctxVerdict(fp, el);
+            if (cv < 0 || nameVerdict(fp, el) < 0) {
+                score.delete(el); identified.delete(el); continue;
+            }
+            if (cv > 0) add(el, 1);
+            // Worth the same 2 as an id, and for the same reason: both are
+            // identifiers the author WROTE DOWN, not properties we inferred
+            // from how the element currently looks or where it currently
+            // sits. That it can carry the threshold alone is not a break with
+            // "independent agreement ≥ 2" — fp.id already does exactly that
+            // above. What keeps it honest is the tie check: a link wrapping
+            // several same-tag elements scores them all equally and the whole
+            // match is rejected, so this heals only when the link path picks
+            // out exactly one candidate.
+            //
+            // Deliberately NOT part of tokenOf/the fast path. A token names
+            // THIS element; a link path names the link, and the fingerprinted
+            // element is only somewhere inside it. That is enough to re-find
+            // by, and not enough to skip re-proving with (F1, 2026-07-23).
+            if (fp.hpath && hrefPathOf(el) === fp.hpath) addNamed(el, 2);
+            // Classes corroborate. They never identify, and they never enter
+            // `identified` — a set worn by a crowd says nothing, and a set
+            // worn by one element says only "nothing else looks like this
+            // right now". A set beyond CLASS_CROWD scores nothing at all;
+            // csel.pts is 0 and we never get here.
+            if (csel.pts) {
+                const have = new Set(el.classList);
+                const hits = fp.classes.filter(cl => have.has(cl)).length;
+                if (hits >= Math.ceil(fp.classes.length / 2)) add(el, csel.pts);
+            }
+            if (fp.cx != null) {
+                const r = el.getBoundingClientRect();
+                const d = Math.hypot(
+                    r.left + r.width / 2 + window.scrollX - fp.cx,
+                    r.top  + r.height / 2 + window.scrollY - fp.cy);
+                if (d <= HEAL_NEAR_PX) add(el, 1);
+            }
+        }
+        let best = null, bestPts = 0, tie = false;
+        for (const [el, pts] of score) {
+            if (pts > bestPts)        { best = el; bestPts = pts; tie = false; }
+            else if (pts === bestPts) tie = true;
+        }
+        if (!best || bestPts < 2 || tie)
+            return { el: null, healed: false, unproven: !!resolved };
+        // F6: a HEAL must rest on at least one IDENTIFYING facet. Classes (1)
+        // plus position (1) reach the threshold while saying only "something
+        // that looks like it, near where it was" — which is exactly what a page
+        // swapping a different control into the same slot looks like.
+        //
+        // The rule is scoped to heals, and the scoping is the whole of it. A
+        // first cut applied it to every accept and the harness showed what that
+        // costs: an unlabelled icon button — no id, no text, no link — could no
+        // longer be re-found AT ALL, moved or not, because a tokenless element
+        // is re-proven on every single resolve and it had nothing to prove
+        // itself with. That is not a hardening, it is deleting a feature.
+        //
+        // The distinction the first cut was missing: when the stored path still
+        // resolves, we have not gone looking for a stranger. The structure is
+        // unchanged and the facets are confirming the occupant of the same slot
+        // — placement evidence is worth something there precisely because the
+        // placement was never in question. It is when the path is DEAD and we
+        // are scanning the document for a successor that "looks similar, sits
+        // nearby" stops being evidence and starts being a coincidence.
+        //
+        // Refusing a heal is the safe failure: the clicker stops and says
+        // identity is exhausted, which is recoverable in a way a wrong click
+        // repeated at 20Hz is not.
+        if (best !== resolved && !identified.has(best))
+            return { el: null, healed: false, unproven: !!resolved };
+        // Winning candidate IS what the selector resolved to: the facets
+        // independently confirm the slot's occupant. That is confirmation,
+        // not a heal — counting it would inflate the heal tally and rewrite
+        // a fingerprint that never drifted.
+        const tokenDrifted = !!want && tokenOf(best) !== want;
+        return { el: best, healed: best !== resolved || tokenDrifted, score: bestPts };
+    }
+
+    // Facet agreement between a stored fingerprint and a live element, on the
+    // same scale refindScored uses. Unlike re-finding, this asks "is this
+    // still the thing I was pointed at" of one specific element (F4).
+    function agreement(fp, el, withPlace = true) {
+        if (!el || el.tagName !== fp.tag) return 0;
+        let pts = 0;
+        // Same rule as re-finding: a changed item is not drift, it is a
+        // different target, and nothing else about the face can make it up.
+        const cv = ctxVerdict(fp, el);
+        if (cv < 0 || nameVerdict(fp, el) < 0) return 0;
+        if (cv > 0) pts += 1;
+        const want = tokenOfFp(fp);
+        if (want) pts += (tokenOf(el) === want) ? 2 : 0;
+        // Still inside the link to the same place. This is the facet most
+        // worth having in the F4 check: an element can be restyled, remeasured
+        // and moved across the page and still be the link to the same place.
+        // Trust should not decay for that, and before this facet existed it
+        // did —
+        // on a compiled DOM the baseline had only text and position to hold
+        // on to, and a feed reflow spends both.
+        if (fp.hpath && hrefPathOf(el) === fp.hpath) pts += 2;
+        if (fp.text && wordsOf(el) === words(fp.text)) {
+            pts += 1;
+            // Unique text is decisive here for the same reason it is decisive
+            // in refindScored: "the only button saying Pay now" is what the
+            // user meant. A baseline check held to a STRICTER standard than
+            // re-finding would veto the v0.1 promise — same tag+text, new
+            // identity, new location — which is a feature, not drift.
+            let n = 0;
+            for (const o of (scopeOf(fp) || document).querySelectorAll(fp.tag))
+                if (wordsOf(o) === words(fp.text)) n++;
+            if (n === 1) pts += 2;
+        }
+        // Same selectivity rule as re-finding, and it must stay the same: a
+        // baseline held to a different standard than the re-finder either
+        // vetoes good heals or blesses ones the re-finder would refuse. The
+        // v0.5.2 lesson about unique text applies verbatim to this facet.
+        const csel = classSelectivity(fp);
+        if (csel.pts) {
+            const have = new Set(el.classList);
+            const hits = fp.classes.filter(cl => have.has(cl)).length;
+            if (hits >= Math.ceil(fp.classes.length / 2)) pts += csel.pts;
+        }
+        if (withPlace && fp.cx != null) {
+            const r = el.getBoundingClientRect();
+            const d = Math.hypot(
+                r.left + r.width / 2 + window.scrollX - fp.cx,
+                r.top  + r.height / 2 + window.scrollY - fp.cy);
+            if (d <= HEAL_NEAR_PX) pts += 1;
+        }
+        return pts;
+    }
+
+    // Identity debt (F4). Every heal is scored against fp0 — the ORIGINAL
+    // anchor — not against the fingerprint the last heal left behind. N heals
+    // that each clear threshold against their immediate predecessor can walk
+    // arbitrarily far from what the user picked; measuring against the
+    // baseline is the only thing that notices. TRUST_FLOOR is the point where
+    // the clicker has to admit it is no longer clicking what it was told to.
+    const TRUST_FULL = 5, TRUST_FLOOR = 2;
+    function trustOf(c, fp0, el) {
+        if (!fp0 || !el) return TRUST_FULL;
+        return agreement(fp0, el);
+    }
+
+    // The RING is not the floor. The floor above is a safety stop on an
+    // absolute score and stays one. The ring is a picture of drift, and until
+    // 0.5.17 it drew the absolute score too, out of TRUST_FULL: an element
+    // with few facets — the big cookie has an id and a seat, no words, no
+    // link — scored 3 of 5 against ITSELF and wore a 60% ring from the first
+    // reload, a gold disc with a bite out of it (Magnus, 2026-09-24). Drift
+    // is measured from where the element started, so the ring is now the
+    // identity score over the element's own score when first confirmed, and
+    // leaves position out: a resize moves an element without making it any
+    // less itself.
+    function setBaseline(c, el) {
+        if (c.ringFull == null && el) c.ringFull = Math.max(1, agreement(c.fp0 || c.fp, el, false));
+    }
+    function ringOf(c, el) {
+        if (c.ringFull == null || !el) return null;
+        return Math.min(1, agreement(c.fp0 || c.fp, el, false) / c.ringFull);
+    }
+
+    function refind(fp) { return refindScored(fp).el; }
+
+    // Re-find with commitment: on a heal the fingerprint is rewritten in
+    // place from the found element, the heal is counted and persisted, and
+    // the status says so. fp0 is the untouched baseline, tried when the
+    // live fingerprint fails outright.
+    function reanchor(c, fp, fp0, what) {
+        let r = refindScored(fp);
+        let why = r.healed ? `${r.score} facets agree` : null;
+        if (!r.el && fp0 && fp0.css !== fp.css) {
+            const r0 = refindScored(fp0);
+            if (r0.el) {
+                why = r0.healed ? `${r0.score} facets agree via the original anchor`
+                                : "original anchor works again";
+                r = { el: r0.el, healed: true };
+            }
+        }
+        if (r.el && r.healed) {
+            // Score the successor against the BASELINE before committing, so
+            // the drift is measured from where the user pointed rather than
+            // from the last place we drifted to (F4).
+            const trust = trustOf(c, fp0 || fp, r.el);
+            if (trust < TRUST_FLOOR) {
+                c.trust = trust;
+                c.exhausted = `identity exhausted — ${what} no longer resembles ` +
+                              `what you picked (${trust}/${TRUST_FULL} against the original)`;
+                save();
+                return null;      // tick() stops on this, and says why
+            }
+            c.trust = trust;
+            c.ring = ringOf(c, r.el);
+            Object.assign(fp, fingerprint(r.el));
+            c.heals = (c.heals || 0) + 1;
+            c.status = `re-anchored ${what} — fingerprint healed (${why})` +
+                       (trust < TRUST_FULL ? ` · trust ${trust}/${TRUST_FULL}` : "");
+            save();
+        } else if (r.el) {
+            c.trust = trustOf(c, fp0 || fp, r.el);
+            // Confirmed, not healed: this is the element as it was picked,
+            // as far as anything can tell. First time seen, it sets the mark.
+            setBaseline(c, r.el);
+            c.ring = ringOf(c, r.el);
+        } else {
+            // A saved pre-0.5.24 fingerprint cannot know whether a newly
+            // labelled occupant is still the picked action. Say why the
+            // familiar slot is being refused, rather than just "lost".
+            if (needsNameRepick(fp))
+                c.status = `${what} needs a fresh pick to record its aria-label`;
+            else if (r.unproven)
+                c.status = `${what} could not be re-proven — the slot resolves, ` +
+                           `but nothing about the element still agrees`;
+        }
+        return r.el;
+    }
+
+    // ── Twin-node gates: the Sensor (v0.3) ──────────────────────────────────
+    // A sensor is a second fingerprinted node: watch THIS element, click
+    // THAT one when the condition holds. Both nodes ride the same
+    // fingerprint/re-find machinery; the sensor badge (an eye in the
+    // clicker's color) makes the second node visible on the page.
+
+    // First number in the text wins, thousands-commas stripped, K/M/B/T
+    // suffix honored only when it touches the number and isn't the start
+    // of a word ("1.2K" scales; "5 Minutes" is 5; "100ms" is 100).
+    function parseNum(text) {
+        const m = String(text).match(/(-?\d[\d,]*(?:\.\d+)?)(?:([kKmMbBtT])(?![a-zA-Z]))?/);
+        if (!m) return null;
+        let n = parseFloat(m[1].replace(/,/g, ""));
+        if (m[2]) n *= { k: 1e3, m: 1e6, b: 1e9, t: 1e12 }[m[2].toLowerCase()];
+        return isNaN(n) ? null : n;
+    }
+
+    function sensorReading(el) {
+        if (/^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName)) return String(el.value);
+        return (el.textContent || "").trim();
+    }
+
+    function readSensorEl(c) {
+        if (!c.sensorEl || !c.sensorEl.isConnected)
+            c.sensorEl = reanchor(c, c.sensor.fp, c.sensor.fp0, "sensor");
+        return c.sensorEl;
+    }
+
+    // → {lost:true} | {pass, why, reading}. `why` is the honest waiting
+    // status, always naming what the sensor actually reads right now.
+    function evalSensor(c) {
+        const el = readSensorEl(c);
+        if (!el) return { lost: true };
+        const reading = sensorReading(el);
+        const disp = reading.length > 24 ? reading.slice(0, 21) + "…" : reading;
+        const s = c.sensor;
+        let pass = false, why = "";
+        switch (s.cond) {
+            case "changes":
+                // Baseline on first look; every subsequent difference opens
+                // the gate for exactly one tick.
+                if (c._sensorLast === undefined) c._sensorLast = reading;
+                else if (reading !== c._sensorLast) { c._sensorLast = reading; pass = true; }
+                why = `waiting for change — reads “${disp}”`;
+                break;
+            case "contains":
+                if (String(s.value).trim() === "") { why = "sensor needs a value"; break; }
+                pass = reading.toLowerCase().includes(String(s.value).toLowerCase());
+                why = `waiting — reads “${disp}”, needs “${s.value}”`;
+                break;
+            default: {  // gte / lte / eq
+                if (String(s.value).trim() === "") { why = "sensor needs a value"; break; }
+                const rv = parseNum(reading), tv = parseNum(String(s.value));
+                const sym = { gte: "≥", lte: "≤", eq: "=" }[s.cond];
+                if (s.cond === "eq" && (rv === null || tv === null)) {
+                    pass = reading === String(s.value).trim();   // string equality fallback
+                    why = `waiting — reads “${disp}”, needs ${sym} ${s.value}`;
+                } else if (rv === null || tv === null) {
+                    why = `waiting — no number in “${disp}”`;
+                } else {
+                    pass = s.cond === "gte" ? rv >= tv
+                         : s.cond === "lte" ? rv <= tv : rv === tv;
+                    why = `waiting — reads “${disp}”, needs ${sym} ${s.value}`;
+                }
+            }
+        }
+        return { pass, why, reading };
+    }
+
+    function syncSensorBadge(c) {
+        if (!c.sensor) {
+            if (c.sensorBadge) { c.sensorBadge.remove(); c.sensorBadge = null; }
+            return;
+        }
+        if (!c.sensorBadge) {
+            const b = document.createElement("div");
+            b.className = "sensorb";
+            b.textContent = "👁";
+            b.style.setProperty("--mtc", c.color);
+            b.title = `MouseTools sensor for clicker #${c.id} — click to configure`;
+            
+            b.tabIndex = 0;
+            b.setAttribute("role", "button");
+            b.setAttribute("aria-label", `Sensor for clicker #${c.id}`);
+            b.addEventListener("keydown", (e) => {
+                if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault(); e.stopPropagation();
+                    openPanel(c);
+                }
+            });
+
+            b.addEventListener("click", (e) => {
+                e.preventDefault(); e.stopPropagation(); openPanel(c);
+            });
+            b.addEventListener("contextmenu", (e) => {
+                e.preventDefault(); e.stopPropagation(); openPanel(c);
+            });
+            root.appendChild(b);
+            c.sensorBadge = b;
+        }
+        const el = readSensorEl(c);
+        if (!el) { c.sensorBadge.style.display = "none"; return; }
+        const r = el.getBoundingClientRect();
+        c.sensorBadge.style.display = "flex";
+        c.sensorBadge.style.left = (r.right + window.scrollX - 8) + "px";
+        c.sensorBadge.style.top  = (r.top  + window.scrollY - 8) + "px";
+    }
+
+    // ── The click itself (split into press/release so hold mode exists) ─────
+    function evOpts(clientX, clientY) {
+        const base = { bubbles: true, cancelable: true, composed: true,
+                       view: window, clientX, clientY,
+                       // Not derived by Chrome for synthetic events — unset
+                       // means 0, and coordinate-checking widgets miss.
+                       screenX: clientX + (window.screenX || 0),
+                       screenY: clientY + (window.screenY || 0),
+                       button: 0,
+                       // The click count. A real single click carries 1 on
+                       // mousedown, mouseup and click; unset it is 0, which
+                       // is what a keyboard- or script-made click carries,
+                       // and pages read it. Cookie Clicker limits detail-0
+                       // clicks to 3 a second and silently drops the rest,
+                       // so a fast clicker's count ran on while the cookie
+                       // stood still (Magnus, 2026-09-24; its main.js,
+                       // Game.ClickCookie). Pointer events carry 0 natively.
+                       detail: 1 };
+        return { base, ptr: { ...base, detail: 0, pointerId: 1, pointerType: "mouse", isPrimary: true } };
+    }
+
+    // Chrome computes pageX/pageY for SYNTHETIC events as clientX/clientY —
+    // scroll is IGNORED (verified empirically 2026-07-19: clientY 110 at
+    // scrollY 1400 gave pageY 110, not 1510). They are readonly, so the init
+    // dict can't set them; pin the true values onto the instance instead.
+    function fixPage(ev, clientX, clientY) {
+        Object.defineProperty(ev, "pageX", { value: clientX + window.scrollX });
+        Object.defineProperty(ev, "pageY", { value: clientY + window.scrollY });
+        return ev;
+    }
+
+    function fireDown(el, clientX, clientY) {
+        const { base, ptr } = evOpts(clientX, clientY);
+        el.dispatchEvent(fixPage(new PointerEvent("pointerdown", ptr), clientX, clientY));
+        el.dispatchEvent(fixPage(new MouseEvent("mousedown", base), clientX, clientY));
+    }
+
+    function fireUp(el, clientX, clientY) {
+        const { base, ptr } = evOpts(clientX, clientY);
+        el.dispatchEvent(fixPage(new PointerEvent("pointerup", ptr), clientX, clientY));
+        el.dispatchEvent(fixPage(new MouseEvent("mouseup", base), clientX, clientY));
+        el.dispatchEvent(fixPage(new MouseEvent("click", base), clientX, clientY));
+        // native order: a press released on the same element yields a click
+    }
+
+    function fireClick(el, clientX, clientY) {
+        fireDown(el, clientX, clientY);
+        fireUp(el, clientX, clientY);
+    }
+
+    // document.elementFromPoint stops at a shadow HOST; the button inside a
+    // web component would never get the event. Pierce open shadow roots.
+    function deepElementFromPoint(x, y) {
+        let el = document.elementFromPoint(x, y);
+        while (el && el.shadowRoot) {
+            const inner = el.shadowRoot.elementFromPoint(x, y);
+            if (!inner || inner === el) break;
+            el = inner;
+        }
+        return el;
+    }
+
+    // ── F7: reachability. Element mode dispatches straight at c.el; point
+    // mode hit-tests via deepElementFromPoint. So the two ways of clicking
+    // disagreed about what is REACHABLE, exactly as the two ways of picking
+    // once disagreed about what is SELECTABLE (F2). Element mode would click
+    // through a modal shade, a loading overlay or a cookie wall — things a
+    // hand cannot reach, which is the one class of click this tool has the
+    // least business making.
+    //
+    // A covered target is a WAIT, not a fault: the page is saying "not now",
+    // and modals close. The valves are checked before the gate in tick(), so
+    // a permanent cover still cannot hang a clicker forever.
+    function composedContains(anc, node) {
+        // Node.contains() stops at shadow boundaries, so a host would look
+        // occluded by its own content. Walk the COMPOSED tree instead.
+        for (let n = node; n; n = n.parentNode || n.host)
+            if (n === anc) return true;
+        return false;
+    }
+
+    function occluder(el, cx, cy) {
+        // Off-viewport is a different condition with its own handling; do not
+        // report it as occlusion or the stop reason lies.
+        if (cx < 0 || cy < 0 || cx > window.innerWidth || cy > window.innerHeight)
+            return null;
+        host.style.display = "none";
+        const hit = deepElementFromPoint(cx, cy);
+        host.style.display = "";
+        if (!hit || hit === el || composedContains(el, hit)) return null;
+        // hit CONTAINING el also counts as covered: that is el with
+        // pointer-events:none, which no real click reaches either.
+        return hit;
+    }
+
+    function briefly(el) {
+        const id = el.id ? "#" + el.id : "";
+        const cls = !id && el.classList && el.classList[0] ? "." + el.classList[0] : "";
+        return el.tagName.toLowerCase() + id + cls;
+    }
+
+    // F2: e.target retargets to the shadow HOST for an open shadow root, so
+    // pick mode saw a wrapper where point mode saw the control. The composed
+    // path names the true inner element and, unlike a coordinate hit-test,
+    // works for events that carry no coordinates. Our own overlay keeps the
+    // old behaviour: a click inside it reports the host, as the callers expect.
+    function pickTarget(e) {
+        const path = e.composedPath ? e.composedPath() : [];
+        if (path.includes(host)) return e.target;
+        return path[0] || e.target;
+    }
+
+    function resolvePointTarget(c) {
+        const cx = c.x - window.scrollX, cy = c.y - window.scrollY;
+        if (cx < 0 || cy < 0 || cx >= innerWidth || cy >= innerHeight) return null;
+        // Our own UI must never swallow the click. display:none + restore is
+        // synchronous — no frame paints in between, so no flicker.
+        host.style.display = "none";
+        const el = deepElementFromPoint(cx, cy);
+        host.style.display = "";
+        return el ? { el, cx, cy } : null;
+    }
+
+    function resolveTarget(c) {
+        if (c.mode === "point") {
+            c.pinGone = null;
+            if (c.pin) {
+                if (!carrier(c)) {
+                    c.pinGone = `the ${(c.pin.tag || "surface").toLowerCase()} this pin ` +
+                                `is on is gone`;
+                    c.status = c.pinGone + " — waiting";
+                    return null;
+                }
+                follow(c);
+            }
+            return resolvePointTarget(c);
+        }
+        // element mode
+        // Clear the cover BEFORE anything can return early. Set on one tick
+        // and left standing on the next, it outranks the miss counter in
+        // tick() — so a target that was covered and then genuinely lost
+        // would wait forever on a stale reason instead of stopping with a
+        // true one. A flag that gates a stop must not survive its own check.
+        c.covered = null;
+        // A connected node is not a proven one. Before this it was clicked on
+        // sight, which is how a repainted row (M1) kept its old clicker: the
+        // node never left, only the item around it did. Asking costs one walk
+        // over a row per tick, and only when the pick recorded an item.
+        let moved = null, renamed = false, newName = null;
+        if (c.el && c.el.isConnected) {
+            if (ctxVerdict(c.fp, c.el) < 0) {
+                moved = contextOf(c.el); c.el = null;
+            } else if (nameVerdict(c.fp, c.el) < 0) {
+                renamed = true; newName = ariaLabelOf(c.el); c.el = null;
+            }
+        }
+        if (!c.el || !c.el.isConnected)
+            c.el = reanchor(c, c.fp, c.fp0, "target");
+        const repick = !c.el && needsNameRepick(c.fp);
+        c.itemGone = !c.el && moved ? `the row it acts on changed — picked in ` +
+            `"${c.fp.ctxSaid}", now "${moved.said}"` : !c.el && renamed ?
+            (!Object.prototype.hasOwnProperty.call(c.fp, "ariaLabel") ?
+                `its old fingerprint did not record the aria-label — re-pick this control` :
+                `its aria-label changed — picked "${c.fp.ariaLabel || "nothing"}", now "${newName || "nothing"}"`) :
+            repick ? `the target needs a fresh pick to record its aria-label` : null;
+        if (c.itemGone) c.status = c.itemGone + (repick ? "" : " — waiting for it");
+        if (!c.el) return null;
+        follow(c);
+        const r = c.el.getBoundingClientRect();
+        const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+        const cov = occluder(c.el, cx, cy);       // F7
+        if (cov) { c.covered = briefly(cov); return null; }
+        return { el: c.el, cx, cy };
+    }
+
+    function doClick(c) {
+        if (!stillHere()) return false;
+        const t = resolveTarget(c);
+        if (!t) return false;
+        fireClick(t.el, t.cx, t.cy);
+        return true;
+    }
+
+    // One miss more. True when it is time to give up: enough misses, over
+    // enough time. Until an auto-started clicker has found its target once,
+    // the time is the page's load, and the status says what it is waiting on.
+    function missed(c) {
+        const now = Date.now();
+        if (!c.misses) c.missSince = now;
+        c.misses++;
+        const patience = c.awaitingPage ? LOAD_PATIENCE_MS : MISS_PATIENCE_MS;
+        if (c.awaitingPage && now - c.missSince < patience)
+            c.status = "auto-started — waiting for the page to build its target";
+        return c.misses >= MAX_MISSES && now - c.missSince >= patience;
+    }
+
+    // ── Engine: jittered setTimeout chain with honest stop reasons ──────────
+    function tick(c) {
+        if (!c.running) return;
+        if (!stillHere()) return;
+        holdLife();
+        if (c.stopAfterN > 0 && c.count >= c.stopAfterN)
+            return stop(c, `click limit reached (${c.stopAfterN})`);
+        if (c.stopAfterMin > 0 && Date.now() - c.startedAt >= c.stopAfterMin * 60000)
+            return stop(c, `time limit reached (${c.stopAfterMin}m)`);
+            // The valve outranks the gate: a clicker waiting on a sensor
+            // still stops when its time is up. A valve that a gate could
+            // hold open forever wouldn't be a valve.
+
+        let act = true;
+        if (c.sensor) {
+            const s = evalSensor(c);
+            syncSensorBadge(c);          // watched element may have moved
+            if (s.lost) {
+                // A missing sensor is a fault, not a wait: the gate cannot
+                // be honestly evaluated, so we don't click on a guess.
+                act = false; c.gated = false;
+                if (missed(c))
+                    return stop(c, "sensor element lost", true);
+                c.status = "sensor element missing — retrying";
+            } else {
+                const wasGated = c.gated;
+                c.gated = !s.pass;
+                if (c.gated) {
+                    act = false; c.misses = 0;
+                    c.status = s.why;
+                } else {
+                    c.status = "running";
+                    // The gate just opened: NOW clicking begins, so NOW
+                    // the finger taps. Arming was silent on purpose.
+                    if (wasGated) tapSequence(c);
+                }
+            }
+        }
+
+        if (act) {
+            if (doClick(c)) {
+                c.count++; c.misses = 0; c.awaitingPage = false;
+                c.lastClickAt = Date.now();   // the trap detector's evidence
+                reportBadge();
+            } else if (c.exhausted) {
+                // Not a miss to retry: the successor was FOUND and rejected.
+                // Retrying would re-find the same wrong element MAX_MISSES
+                // times and then lie about why it stopped.
+                const why = c.exhausted; c.exhausted = null;
+                return stop(c, why, true);
+            } else if (c.covered) {
+                // F7: the element is found and fine — the page is busy. Wait
+                // like a closed gate, and do not spend a miss on it, or a
+                // slow modal would stop a healthy clicker with a false
+                // reason ("target element lost" would be a lie here).
+                c.misses = 0;
+                c.status = `target covered by ${c.covered} — waiting`;
+            } else {
+                if (missed(c))
+                    return stop(c, c.mode === "point"
+                        ? c.pinGone || "target off-screen too long"
+                        : c.itemGone || "target element lost", true);
+            }
+        }
+        updateIcon(c);
+        if (panelFor === c) refreshPanel(c);   // live count + sensor reading
+        const jitter = c.jitterMs > 0 ? (Math.random() * 2 - 1) * c.jitterMs : 0;
+        c.timer = setTimeout(() => tick(c),
+            Math.max(MIN_INTERVAL_MS, c.intervalMs + jitter));
+    }
+
+    // What a clicker will go after, said in one line from the fingerprint
+    // alone — no live element needed, because an imported clicker has not
+    // resolved one yet and the whole point is to speak before it does.
+    function describeTarget(c) {
+        if (c.mode === "point") return `whatever sits at ${Math.round(c.x)},${Math.round(c.y)}`;
+        const fp = c.fp || {};
+        if (fp.text) return `"${fp.text}"`;
+        if (fp.id)   return "#" + fp.id;
+        if (fp.css)  return fp.css;
+        return fp.tag ? fp.tag.toLowerCase() : "an element";
+    }
+
+    // Wait until the document stops changing. Returns a canceller, because a
+    // clicker can be stopped or removed while it waits and an observer that
+    // outlives its clicker will fire a click for something that no longer
+    // exists.
+    function whenStable(cb) {
+        const began = Date.now();
+        let quiet = null, obs = null, done = false;
+        const finish = (why) => {
+            if (done) return;
+            done = true;
+            if (obs) obs.disconnect();
+            clearTimeout(quiet);
+            cb(why);
+        };
+        obs = new MutationObserver(() => {
+            if (Date.now() - began > NAV_CAP_MS)
+                return finish("the page never went quiet");
+            clearTimeout(quiet);
+            quiet = setTimeout(() => finish(null), NAV_QUIET_MS);
+        });
+        // BODY, not documentElement, and the reason is load-bearing: our own
+        // overlay host is a child of <html>, and every hit test toggles its
+        // display attribute. Watching documentElement would make any other
+        // running clicker on the page count as page activity, so "stable"
+        // could never arrive and every guarded click would land on the 10s
+        // cap instead. Our UI also lives inside a shadow root, which a
+        // MutationObserver does not enter — so with the host excluded, what
+        // is left is exactly the page's own changes.
+        obs.observe(document.body || document.documentElement, {
+            childList: true, subtree: true, attributes: true, characterData: true
+        });
+        quiet = setTimeout(() => finish(null), NAV_QUIET_MS);
+        return () => { done = true; if (obs) obs.disconnect(); clearTimeout(quiet); };
+    }
+
+    // The guarded path for a click that takes the page away. It does NOT need
+    // a global scheduler to be "last": everything else on the page repeats and
+    // this waits, so by construction it fires after the others have had their
+    // turn. That is the whole of what an ordering would have bought here.
+    function startNavOnce(c, statusMsg) {
+        c.lifetime = (c.lifetime || 0) + (c.count || 0);
+        c.running = true; c.count = 0; c.misses = 0; c.startedAt = Date.now();
+        c.sad = false; c.gated = false;
+        c.status = statusMsg
+            ? statusMsg + " — waiting for the page to settle"
+            : "waiting for the page to settle, then one click";
+        updateIcon(c); refreshPanel(c);
+        c.navCancel = whenStable((why) => {
+            c.navCancel = null;
+            if (!c.running) return;
+            c.status = (why ? why + " — " : "") + "settling, then one click";
+            updateIcon(c); refreshPanel(c);
+            c.timer = setTimeout(() => {
+                if (!c.running) return;
+                if (doClick(c)) {
+                    c.count++; c.lastClickAt = Date.now(); reportBadge();
+                    return stop(c, "navigation click fired once");
+                }
+                // Not a miss to retry: this click was always going to be the
+                // only one, so a failure here ends it rather than looping.
+                return stop(c, c.covered
+                    ? `target covered by ${c.covered} — not clicked`
+                    : "target element lost — not clicked", true);
+            }, NAV_SETTLE_MS);
+        });
+    }
+
+    function start(c, statusMsg) {
+        if (c.running) return;
+        cancelGrace(c);          // an explicit start supersedes a pending one
+        // CONSULTATIONS #6, the import mitigation: a fingerprint is a
+        // description of something to click on YOUR screen, and an imported
+        // one was written against someone else's. So the first start is spent
+        // showing what it will go after. The second start is the consent, and
+        // it is consent to a named target rather than to a dialog.
+        if (c.imported) {
+            c.imported = false;
+            c.status = `imported — will click ${describeTarget(c)}. `
+                     + `Start again to confirm.`;
+            updateIcon(c); refreshPanel(c); save();
+            return;
+        }
+        // Starting by hand is the undo for a refused auto-start: the user has
+        // seen the reason and overridden it, so the mark is spent. It will be
+        // set again on the next unload if the loop is real.
+        c.trapped = false;
+        if (c.action === "hold") return press(c, statusMsg);
+        // A click that takes the page away is not a rate — it is an event.
+        if (c.navGuard) return startNavOnce(c, statusMsg);
+        // The per-run counter is retired into the lifetime tally before it
+        // is zeroed, so the badge never falls backwards on a resume (F3).
+        c.lifetime = (c.lifetime || 0) + (c.count || 0);
+        c.running = true; c.count = 0; c.misses = 0; c.startedAt = Date.now();
+        c.status = statusMsg || "running";
+        c.sad = false;
+        c.gated = false;
+        c._sensorLast = undefined;      // "changes" re-baselines every start
+        // Stagger (v0.4): N clickers on the same interval must not fire in
+        // lockstep. The first starter clicks immediately (unchanged); each
+        // additional same-interval starter joins phase-offset, and its
+        // status says so — a delayed first click is announced, not silent.
+        const peers = [...clickers.values()].filter(o =>
+            o !== c && o.running && o.action !== "hold" &&
+            o.intervalMs === c.intervalMs).length;
+        if (peers > 0) {
+            const phase = Math.round(c.intervalMs * peers / (peers + 1));
+            c.status += ` (staggered ${phase}ms)`;
+            c.timer = setTimeout(() => tick(c), phase);
+        } else {
+            tick(c);
+        }
+        updateIcon(c); refreshPanel(c);
+        // Starting straight into a closed gate: the eye watches, the
+        // finger doesn't tap — it taps when the gate opens (see tick).
+        if (c.running && !c.gated) tapSequence(c);
+    }
+
+    // Hold mode: press once and stay pressed. Release comes from the user,
+    // from "time to press" (holdMs), or from the safety valve — whichever
+    // is earliest — and always says which one it was.
+    function press(c, statusMsg) {
+        const t = resolveTarget(c);
+        if (!t) return stop(c, "target not found", true);
+        fireDown(t.el, t.cx, t.cy);
+        c.held = { el: t.el, cx: t.cx, cy: t.cy };
+        c.running = true; c.startedAt = Date.now();
+        c.status = statusMsg || "holding";
+        c.sad = false;
+        c.gated = false;    // sensors gate auto-click only; hold ignores them
+        let ms = 0, why = "";
+        if (c.holdMs > 0) { ms = c.holdMs; why = `released after ${c.holdMs}ms`; }
+        if (c.stopAfterMin > 0) {
+            const valve = c.stopAfterMin * 60000;
+            if (!ms || valve < ms) { ms = valve; why = `released by safety valve (${c.stopAfterMin}m)`; }
+        }
+        if (ms) c.timer = setTimeout(() => stop(c, why), ms);
+        updateIcon(c); refreshPanel(c);
+        tapSequence(c);   // a fist pressing down taps too, once is honest
+    }
+
+    function stop(c, reason, sad = false) {
+        c.awaitingPage = false;      // load patience belongs to one auto-start
+        c.running = false;
+        clearTimeout(c.timer);
+        // A pending auto-start is a form of running, for every purpose that
+        // matters here: STOP ALL, the panic hotkey and REMOVE must all cancel
+        // it, or the panic button would be outlived by the thing it panicked
+        // about.
+        if (c.graceTimer) { clearInterval(c.graceTimer); c.graceTimer = null; }
+        // A pending navigation click is the same kind of debt: an observer
+        // that outlives its clicker would fire a click for something that has
+        // been stopped, or removed.
+        if (c.navCancel) { c.navCancel(); c.navCancel = null; }
+        if (c.held) {
+            // Release exactly what we pressed — wherever it lives now. A
+            // held button must NEVER survive its clicker stopping, whatever
+            // the stop path (toggle, valve, stop-all, removal).
+            const { el } = c.held;
+            let { cx, cy } = c.held;
+            if (el && el.isConnected && c.mode === "element") {
+                const r = el.getBoundingClientRect();
+                cx = r.left + r.width / 2; cy = r.top + r.height / 2;
+            }
+            if (el) fireUp(el, cx, cy);
+            c.held = null;
+        }
+        c.status = reason || "stopped";
+        c.sad = sad;
+        c.gated = false;
+        updateIcon(c); refreshPanel(c);
+        reportBadge();
+    }
+
+    // ── Badge reporting (v0.4): this frame's absolute click total ──────────
+    // Throttled, not debounced: a debounce that resets on every click would
+    // never fire while clicking faster than its window. Totals are computed
+    // at send time, so the last report after a stop is always final.
+    let badgeTimer = null;
+    function reportBadge() {
+        if (!hasChrome || !chrome.runtime.sendMessage || badgeTimer || !stillHere()) return;
+        badgeTimer = setTimeout(() => {
+            badgeTimer = null;
+            // F3: c.count is a PER-RUN counter (stop-after-N resets it on
+            // every start), so summing it made the badge fall backwards when
+            // a counted clicker was resumed. The badge is a lifetime tally.
+            let total = 0;
+            for (const c of clickers.values()) total += (c.lifetime || 0) + c.count;
+            chrome.runtime.sendMessage({ type: "MT_BADGE", count: total })
+                .catch(() => {});
+        }, 400);
+    }
+
+    // ── Icon widget: the interface itself ───────────────────────────────────
+    function buildWidget(c) {
+        const w = document.createElement("div");
+        w.className = "clicker";
+        w.style.left = c.x + "px";
+        w.style.top  = c.y + "px";
+
+        if (c.mode === "point") {
+            const dot = document.createElement("div");
+            dot.className = "dot";
+            dot.style.background = c.color;
+            w.appendChild(dot);
+            const stem = document.createElement("div");
+            stem.className = "stem";
+            stem.style.background = `linear-gradient(${c.color}, transparent)`;
+            w.appendChild(stem);
+        }
+
+        const icon = document.createElement("div");
+        icon.className = "icon";
+        icon.textContent = "▶";
+        w.appendChild(icon);
+
+        // The Finger: when the three start-taps finish, fade to the mini
+        // colorbearer — but only if still running (the hover loop is
+        // infinite and never fires animationend).
+        icon.addEventListener("animationend", () => {
+            icon.classList.remove("tapping");
+            if (c.running) icon.classList.add("mini");
+        });
+
+        // One job per button (Magnus's grammar, pulled forward from v0.2):
+        // left-click pauses/resumes, right-drag moves (paused OR running),
+        // right-click without a drag opens the config GUI.
+        icon.addEventListener("contextmenu", (e) => {
+            e.preventDefault(); e.stopPropagation();
+        });
+        icon.addEventListener("click", (e) => {
+            e.preventDefault(); e.stopPropagation();
+            // During the grace window the icon means HOLD, not start — the
+            // status says "click the icon to hold" and it has to be true. A
+            // click that started the thing three seconds early would be the
+            // exact opposite of the escape it advertises.
+            if (cancelGrace(c)) return;
+            c.running
+                ? stop(c, c.action === "hold" ? "released by you" : "paused by you")
+                : start(c);
+        });
+
+        // Window-level drag listeners for the pointer session: pointer
+        // capture is unreliable (fast gestures, touch, synthetic pointers),
+        // and without it a 28px icon loses the pointer on the first quick
+        // move and the drag freezes.
+        icon.addEventListener("pointerdown", (e) => {
+            if (e.button !== 2) return;
+            e.preventDefault(); e.stopPropagation();
+            // Alt + right-drag pulls off a DUPLICATE (v0.4); plain
+            // right-drag moves. Right-drag was claimed by move in the
+            // v0.1.2 grammar, so duplication rides the modifier — and
+            // without an actual drag, Alt or not, it's still "configure".
+            const dupMode = e.altKey;
+            let dup = null;
+            const drag = { sx: e.pageX, sy: e.pageY, ox: c.x, oy: c.y, moved: false };
+            const cleanup = () => {
+                window.removeEventListener("pointermove", onMove, true);
+                window.removeEventListener("pointerup", onUp, true);
+                window.removeEventListener("pointercancel", onCancel, true);
+            };
+            const onMove = (me) => {
+                const dx = me.pageX - drag.sx, dy = me.pageY - drag.sy;
+                if (Math.abs(dx) + Math.abs(dy) > 4) drag.moved = true;
+                if (!drag.moved) return;
+                if (dupMode) {
+                    if (!dup) dup = duplicateClicker(c);
+                    dup.x = drag.ox + dx; dup.y = drag.oy + dy;
+                    dup.widget.style.left = dup.x + "px";
+                    dup.widget.style.top  = dup.y + "px";
+                } else {
+                    c.x = drag.ox + dx; c.y = drag.oy + dy;
+                    w.style.left = c.x + "px"; w.style.top = c.y + "px";
+                }
+            };
+            const onUp = (ue) => {
+                if (ue.button !== 2) return;
+                cleanup();
+                if (!drag.moved) return openPanel(c);
+                reaimAfterDrag(dup || c);
+                save();
+            };
+            const onCancel = () => {
+                cleanup();
+                // Aborted gesture leaves nothing behind — a half-born
+                // duplicate is removed, not stranded.
+                if (dup) removeClicker(dup);
+            };
+            window.addEventListener("pointermove", onMove, true);
+            window.addEventListener("pointerup", onUp, true);
+            window.addEventListener("pointercancel", onCancel, true);
+        });
+
+        icon.tabIndex = 0;
+        icon.setAttribute("role", "button");
+        icon.addEventListener("keydown", (e) => {
+            if (e.key === "Enter" || e.key === " ") {
+                e.preventDefault(); e.stopPropagation();
+                c.running ? stop(c, c.action === "hold" ? "released by you" : "paused by you") : start(c);
+            } else if (e.key === "c" || e.key === "C") {
+                e.preventDefault(); e.stopPropagation();
+                openPanel(c);
+            }
+        });
+
+        c.widget = w; c.iconEl = icon;
+        root.appendChild(w);
+        updateIcon(c);
+    }
+
+    // ── Sound (0.5.21) ──────────────────────────────────────────────────────
+    // Every click we send plays the page's own click sound — Cookie Clicker
+    // cannot tell us from a hand — and a clicker left running in a tab you
+    // are not looking at keeps it clicking at you (Magnus, 2026-09-24). An
+    // extension cannot silence one sound on an arbitrary page, only the tab,
+    // so: the tab is muted while its clickers run and it is out of view, or
+    // whenever they run if sound is switched off in the popup. The worker
+    // does the muting and only ever unmutes a tab it muted itself.
+    const SOUND_KEY = "mtcfg:sound";
+    let soundOff = false, muteSent = null;
+    function syncMute() {
+        if (!hasChrome || retired) return;
+        let running = false;
+        for (const c of clickers.values()) if (c.running) { running = true; break; }
+        const want = running && (document.visibilityState === "hidden" || soundOff);
+        if (want === muteSent) return;
+        muteSent = want;
+        try { chrome.runtime.sendMessage({ type: "MT_MUTE", on: want }).catch(() => {}); } catch (_) {}
+    }
+    document.addEventListener("visibilitychange", syncMute);
+    // Guarded: a setting that cannot be read must never keep the clicker
+    // itself from loading (narrower chrome.* stubs found that at once).
+    if (hasChrome) try {
+        Promise.resolve(chrome.storage.local.get(SOUND_KEY))
+            .then(g => { soundOff = !!g && g[SOUND_KEY] === "off"; syncMute(); })
+            .catch(() => {});
+        if (chrome.storage.onChanged) chrome.storage.onChanged.addListener((ch, area) => {
+            if (area === "local" && ch[SOUND_KEY]) { soundOff = ch[SOUND_KEY].newValue === "off"; syncMute(); }
+        });
+    } catch (_) { /* sound follows the default: on */ }
+
+    function updateIcon(c) {
+        syncMute();          // start, stop and every state change pass through here
+        if (!c.iconEl) return;
+        const i = c.iconEl;
+        i.textContent = c.running
+            ? (c.action === "hold" ? "✊"
+               : c.covered ? "🚫"
+               : c.gated   ? "👁" : "👆") : "▶";
+        i.classList.toggle("running", c.running);
+        // A covered clicker is the same KIND of state as a gated one —
+        // healthy, running, deliberately not clicking — so it gets the same
+        // amber. It had none, and looked identical to a clicker that was
+        // happily working, which is how it read in the field as "it died
+        // silently" (Magnus, card 02). content.js:13 requires the reason to
+        // be on the icon, not only in the status text nobody is hovering.
+        i.classList.toggle("gated", !!(c.running && (c.gated || c.covered)));
+        i.classList.toggle("stopped-sad", c.sad && !c.running);
+        i.style.setProperty("--mtc", c.sad ? "#ff4757" : c.color);
+        // Identity debt is shown, not just logged: the ring is absent while
+        // the target still matches what was picked, and drains once it stops.
+        const ring = c.ring == null ? 1 : c.ring;
+        i.classList.toggle("debt", ring < 1);
+        i.style.setProperty("--mt-trust", String(Math.max(0, ring)));
+        // A stopped icon must be findable; errors never miniaturize.
+        if (!c.running) i.classList.remove("mini", "tapping");
+        // Waiting is quiet: a gated clicker goes straight to the mini
+        // colorbearer (no taps — nothing is being tapped). Hover still
+        // expands it to the watching eye.
+        if (c.running && c.gated) { i.classList.remove("tapping"); i.classList.add("mini"); }
+        // Covered does NOT miniaturize, and the difference from gated is
+        // deliberate. A gate is an expected condition the user configured and
+        // is waiting on; a cover is something unexpected standing in the way,
+        // and it belongs in the same class as errors — full size and findable.
+        if (c.running && c.covered) i.classList.remove("mini", "tapping");
+        const desc = `MouseTools clicker #${c.id} — ${c.status}` +
+            (c.count ? ` · ${c.count} clicks` : "");
+        i.title = desc +
+            "\nleft-click: pause/resume · right-click: configure · " +
+            "right-drag: move · alt+right-drag: duplicate";
+        i.setAttribute("aria-label", desc);
+    }
+
+    function tapSequence(c) {
+        if (!c.iconEl) return;
+        c.iconEl.classList.remove("mini", "tapping");
+        void c.iconEl.offsetWidth;      // restart the animation from zero
+        c.iconEl.classList.add("tapping");
+    }
+
+    // ── Config panel (one shared instance, opened per clicker) ──────────────
+    const panel = document.createElement("div");
+    panel.className = "panel";
+    panel.style.display = "none";
+    panel.innerHTML = `
+        <h3>🖱 clicker <span class="p-id"></span></h3>
+        <div class="anchor p-anchor"></div>
+        <div class="anchor r-aim"><button class="p-aim"></button></div>
+        <div class="frow"><label for="mt-p-action">action</label><select id="mt-p-action" class="p-action">
+            <option value="click">auto-click</option>
+            <option value="hold">hold button</option></select></div>
+        <div class="frow r-interval"><label for="mt-p-interval">interval (ms)</label><input id="mt-p-interval" class="p-interval" type="number" min="30"></div>
+        <div class="frow r-jitter"><label for="mt-p-jitter">jitter ± (ms)</label><input id="mt-p-jitter" class="p-jitter" type="number" min="0"></div>
+        <div class="frow r-nmax"><label for="mt-p-nmax">stop after (clicks, 0=∞)</label><input id="mt-p-nmax" class="p-nmax" type="number" min="0"></div>
+        <div class="frow r-hold"><label for="mt-p-hold">time to press (ms, 0=hold)</label><input id="mt-p-hold" class="p-hold" type="number" min="0"></div>
+        <div class="navwarn r-nav"><span class="p-navtext"></span>
+            <label class="navopt"><input type="checkbox" class="p-navguard">
+            click once, after the page settles</label></div>
+        <div class="frow r-sensor"><label>sensor</label><button class="p-spick">👁 watch element…</button></div>
+        <div class="frow r-scond"><label for="mt-p-scond">click when it reads</label><select id="mt-p-scond" class="p-scond">
+            <option value="gte">≥</option>
+            <option value="lte">≤</option>
+            <option value="eq">=</option>
+            <option value="contains">contains</option>
+            <option value="changes">changes</option></select>
+            <input aria-label="Sensor value" class="p-sval" type="text"></div>
+        <div class="sread r-sread"></div>
+        <div class="frow"><label for="mt-p-tmax">stop after (min, 0=∞)</label><input id="mt-p-tmax" class="p-tmax" type="number" min="0"></div>
+        <div class="frow"><label for="mt-p-auto">restart on page load</label><input id="mt-p-auto" class="p-auto" type="checkbox"></div>
+        <div class="status"></div>
+        <div class="btns">
+            <button class="p-toggle b-start">START</button>
+            <button class="b-remove">REMOVE</button>
+            <button class="b-close">CLOSE</button>
+        </div>`;
+    root.appendChild(panel);
+    // The panel must never be a click target for a clicker beneath it —
+    // but it lives in our shadow root, which resolvePointTarget hides. Fine.
+    panel.addEventListener("contextmenu", (e) => { e.preventDefault(); e.stopPropagation(); });
+    panel.addEventListener("keydown", (e) => {
+        if (e.key === "Escape") {
+            e.preventDefault(); e.stopPropagation();
+            panel.style.display = "none";
+            panelFor = null;
+        }
+    });
+
+    let panelFor = null;
+    const $ = (sel) => panel.querySelector(sel);
+
+    // Click rows and hold rows are mutually exclusive; the valve row is not.
+    // Sensor rows are click-only (hold ignores sensors) and the condition
+    // row only exists once a sensor is picked; "changes" needs no value.
+    function syncPanelRows() {
+        const hold = $(".p-action").value === "hold";
+        const sens = !!(panelFor && panelFor.sensor);
+        $(".r-interval").style.display = hold ? "none" : "";
+        $(".r-jitter").style.display   = hold ? "none" : "";
+        $(".r-nmax").style.display     = hold ? "none" : "";
+        $(".r-hold").style.display     = hold ? "" : "none";
+        $(".r-sensor").style.display   = hold ? "none" : "";
+        $(".r-scond").style.display    = (hold || !sens) ? "none" : "";
+        $(".r-sread").style.display    = (hold || !sens) ? "none" : "";
+        // Hold has no repeat to guard, so the offer would be meaningless —
+        // but the warning itself still belongs on screen, because "this
+        // element navigates" is true whatever the action is.
+        const nav = panelFor && panelFor.nav;
+        $(".r-nav").style.display = nav ? "" : "none";
+        if (nav) $(".navopt").style.display = hold ? "none" : "";
+        if (sens) $(".p-sval").style.display =
+            $(".p-scond").value === "changes" ? "none" : "";
+    }
+
+    function openPanel(c) {
+        panelFor = c;
+        $(".p-id").textContent = "#" + c.id;
+        $(".p-interval").value = c.intervalMs;
+        $(".p-jitter").value   = c.jitterMs;
+        $(".p-nmax").value     = c.stopAfterN;
+        $(".p-tmax").value     = c.stopAfterMin;
+        $(".p-auto").checked   = c.autoStart;
+        $(".p-action").value   = c.action;
+        $(".p-hold").value     = c.holdMs;
+        $(".p-scond").value    = c.sensor ? c.sensor.cond : "gte";
+        $(".p-sval").value     = c.sensor ? c.sensor.value : "";
+        // textContent, not innerHTML: `to` is a URL out of the page.
+        // "this" is honest for an element clicker, which is aimed at the thing
+        // itself. A point clicker is aimed at a coordinate and the warning
+        // describes whatever was under it when you dropped the icon — say so,
+        // or the sentence claims more certainty than the mode has.
+        $(".p-navtext").textContent = c.nav
+            ? (c.mode === "point"
+                ? `⚠ what was under this point ${navSentence(c.nav)}.`
+                : `⚠ this ${navSentence(c.nav)}.`)
+            : "";
+        $(".p-navguard").checked = !!c.navGuard;
+        syncPanelRows();
+        // Clamp into the viewport: a panel that renders off-screen strands
+        // its own REMOVE button (field report, Magnus 2026-07-19).
+        panel.style.display = "block";
+        const pw = panel.offsetWidth  || 230;
+        const ph = panel.offsetHeight || 240;
+        const minL = window.scrollX + 8, maxL = window.scrollX + innerWidth  - pw - 8;
+        const minT = window.scrollY + 8, maxT = window.scrollY + innerHeight - ph - 8;
+        panel.style.left = Math.min(Math.max(c.x + 20, minL), Math.max(minL, maxL)) + "px";
+        panel.style.top  = Math.min(Math.max(c.y - 20, minT), Math.max(minT, maxT)) + "px";
+        refreshPanel(c);
+    }
+
+    function refreshPanel(c) {
+        if (panelFor !== c || panel.style.display === "none") return;
+        const st = $(".status");
+        st.textContent = c.status + (c.count ? ` · ${c.count} clicks` : "");
+        st.className = "status" + (c.sad ? " bad" : "");
+        // Live, not set once at open: an element clicker that re-anchors is
+        // aimed at something new, and the panel should say so while you
+        // are looking at it.
+        const a = $(".p-anchor");
+        a.textContent = "";
+        a.append(c.mode === "point" ? "📍 point — clicks " : "🎯 element — clicks ");
+        const b = document.createElement("b");
+        b.textContent = describeTarget(c);   // textContent: page-derived text
+        a.append(b);
+        if (c.mode === "point" && c.pin) {
+            a.textContent = "📍 pinned — clicks ";
+            const p = document.createElement("b");
+            p.textContent = describeSurface(c);   // textContent: page-derived
+            a.append(p, ", and moves with it");
+        } else if (c.mode === "point")
+            a.append(", whatever that is now");
+        const aim = $(".p-aim");
+        aim.parentElement.style.display = c.placed ? "" : "none";
+        aim.textContent = c.mode === "element" ? "📍 click the spot instead"
+                                               : "🎯 bind to what is under it";
+        $(".p-spick").textContent = c.sensor ? "✕ clear sensor" : "👁 watch element…";
+        if (c.sensor) {
+            const sel = readSensorEl(c);
+            $(".r-sread").textContent = sel
+                ? `👁 reads: “${sensorReading(sel).slice(0, 40)}”`
+                : "👁 watched element not found";
+        }
+        // Stable .p-toggle selector: the styling class flips between
+        // .b-start/.b-stop, so it must never be used to FIND the button.
+        const bs = $(".p-toggle");
+        bs.textContent = c.action === "hold"
+            ? (c.running ? "RELEASE" : "PRESS")
+            : (c.running ? "STOP" : "START");
+        bs.className = "p-toggle " + (c.running ? "b-stop" : "b-start");
+    }
+
+    function readPanelInto(c) {
+        c.intervalMs   = Math.max(MIN_INTERVAL_MS, parseInt($(".p-interval").value, 10) || 1000);
+        c.jitterMs     = Math.max(0, parseInt($(".p-jitter").value, 10) || 0);
+        c.stopAfterN   = Math.max(0, parseInt($(".p-nmax").value, 10) || 0);
+        c.stopAfterMin = Math.max(0, parseInt($(".p-tmax").value, 10) || 0);
+        c.autoStart    = $(".p-auto").checked;
+        c.holdMs       = Math.max(0, parseInt($(".p-hold").value, 10) || 0);
+        // Turning the guard off mid-wait must not leave the pending one-shot
+        // armed behind it — the checkbox would then be lying about the mode
+        // the clicker is actually in.
+        const guard = $(".p-navguard").checked;
+        if (guard !== c.navGuard) {
+            c.navGuard = guard;
+            if (c.running) stop(c, "stopped — navigation handling changed");
+        }
+        if (c.sensor) {
+            const cond = $(".p-scond").value, val = $(".p-sval").value;
+            if (cond !== c.sensor.cond || val !== c.sensor.value) {
+                c.sensor.cond = cond;
+                c.sensor.value = val;
+                c._sensorLast = undefined;   // fresh baseline for "changes"
+            }
+        }
+        const newAction = $(".p-action").value;
+        if (newAction !== c.action) {
+            if (c.running) stop(c, "stopped — action changed");
+            c.action = newAction;
+            updateIcon(c); refreshPanel(c);
+        }
+        syncPanelRows();
+        save();
+    }
+
+    panel.addEventListener("change", () => { if (panelFor) readPanelInto(panelFor); });
+    $(".p-spick").addEventListener("click", () => {
+        if (!panelFor) return;
+        const c = panelFor;
+        if (c.sensor) {                     // ✕ clear
+            c.sensor = null; c.sensorEl = null; c.gated = false;
+            c._sensorLast = undefined;
+            syncSensorBadge(c); syncPanelRows();
+            updateIcon(c); refreshPanel(c); save();
+        } else {                            // 👁 pick the element to watch
+            enterPickMode((el) => {
+                const sfp = fingerprint(el);
+                c.sensor = { fp: sfp, fp0: JSON.parse(JSON.stringify(sfp)),
+                             cond: "gte", value: "" };
+                c.sensorEl = el;
+                c._sensorLast = undefined;
+                syncSensorBadge(c);
+                openPanel(c);               // re-open: sensor rows now exist
+                save();
+            }, "👁 pick an element to WATCH — Esc to cancel");
+        }
+    });
+    $(".p-toggle").addEventListener("click", () => {
+        if (!panelFor) return;
+        readPanelInto(panelFor);
+        panelFor.running ? stop(panelFor, "stopped by you") : start(panelFor);
+    });
+    // A clicker's widget is shaped by its mode (a point has a dot and a
+    // stem), so a switch of mode rebuilds it in place.
+    function rebuildWidget(c) {
+        if (c.widget) c.widget.remove();
+        buildWidget(c);
+    }
+    // The switch: the same spot, aimed the other way.
+    function switchAim(c) {
+        const wasRunning = c.running;
+        if (wasRunning) stop(c, "re-aimed");
+        // Remembered, so a later drag keeps the choice instead of undoing it.
+        c.preferSpot = c.mode === "element";
+        applyAim(c, aimAt(c.x, c.y, c.preferSpot ? "spot" : "thing"));
+        rebuildWidget(c);
+        save();
+        openPanel(c);
+        if (wasRunning) start(c, "re-aimed");
+    }
+    $(".p-aim").addEventListener("click", () => { if (panelFor) switchAim(panelFor); });
+    // A dropped pin that is dragged somewhere else has been dropped THERE:
+    // aim it again, the same way it chose the first time. A picked element
+    // clicker's icon is only a handle, so it keeps its target and remembers
+    // where the handle now sits.
+    function reaimAfterDrag(c) {
+        if (c.placed) {
+            applyAim(c, aimAt(c.x, c.y, c.preferSpot ? "spot" : "thing"));
+            rebuildWidget(c);
+            return;
+        }
+        const k = carrier(c);
+        if (k) c.rel = relOf(k, c.x, c.y);
+    }
+    // Resizing moves the page under the pins; move the pins with it.
+    let followQueued = false;
+    window.addEventListener("resize", () => {
+        if (followQueued) return;
+        followQueued = true;
+        requestAnimationFrame(() => {
+            followQueued = false;
+            for (const c of clickers.values()) follow(c);
+        });
+    });
+
+    $(".b-remove").addEventListener("click", () => {
+        if (!panelFor) return;
+        removeClicker(panelFor);
+        panel.style.display = "none"; panelFor = null;
+    });
+    $(".b-close").addEventListener("click", () => {
+        panel.style.display = "none"; panelFor = null;
+    });
+
+    // ── Clicker lifecycle ───────────────────────────────────────────────────
+    function makeClicker(cfg) {
+        const c = {
+            id: cfg.id || nextId++,
+            mode: cfg.mode,                      // "point" | "element"
+            x: cfg.x, y: cfg.y,                  // page coords (icon anchor)
+            // Where the icon sits relative to what carries it, so it moves
+            // with it (0.5.16): {dx,dy} px from a box's corner, or {fx,fy}
+            // fractions of a media element. Absent on older clickers, whose
+            // icons stay where they were put, as before.
+            rel: cfg.rel || null,
+            pin: cfg.pin || null,                // a pinned point's surface (fingerprint)
+            pinEl: null,
+            placed: cfg.placed ?? false,         // dropped as a pin: may switch spot/thing
+            preferSpot: cfg.preferSpot ?? false, // the user chose the spot over the thing
+            fp: cfg.fp || null,                  // element fingerprint (live, heals in place)
+            fp0: cfg.fp0 ||                      // baseline anchor — never healed
+                 (cfg.fp ? JSON.parse(JSON.stringify(cfg.fp)) : null),
+            heals: cfg.heals || 0,               // committed corrections, persisted
+            lifetime: cfg.lifetime || 0,         // clicks before the current run (F3)
+            trust: cfg.trust == null ? null : cfg.trust,   // identity debt (F4)
+            ringFull: cfg.ringFull ?? null,      // the element's own identity score (ring)
+            ring: null,
+            el: null,
+            intervalMs: cfg.intervalMs ?? 1000,
+            jitterMs: cfg.jitterMs ?? 0,
+            stopAfterN: cfg.stopAfterN ?? 0,
+            stopAfterMin: cfg.stopAfterMin ?? VALVE_DEFAULT_MIN,
+            autoStart: cfg.autoStart ?? false,
+            // Set when this clicker's own click was followed immediately by
+            // the page unloading. Persisted, because the whole point is that
+            // it survives to the next load — that is where the trap springs.
+            // Before 0.5.17 the user's own reload or tab close set this, so a
+            // stored `true` from then is no evidence at all — and it stuck,
+            // because only a start by hand clears it: auto-start stayed dead
+            // after the fix (Magnus, 2026-09-24). Flags now carry the rule
+            // they were set under, and unmarked ones are dropped.
+            trapped: (cfg.trapped && cfg.trapV === TRAP_RULE) || false,
+            lastClickAt: 0,
+            // Came in through the manager's import, from a bundle that may not
+            // be ours. Spent on the first start (see start()), never persisted
+            // as spent until it is.
+            imported: cfg.imported ?? false,
+            // What the picked element was found to do, and whether we are
+            // treating it as a one-shot because of it. `nav` is a snapshot
+            // taken at pick time — a note about what was true then, not a
+            // live reading, which is why it is described and not re-derived.
+            nav: cfg.nav || null,
+            navGuard: cfg.navGuard ?? false,
+            navCancel: null,
+            action: cfg.action ?? "click",       // "click" | "hold"
+            holdMs: cfg.holdMs ?? 0,             // "time to press"; 0 = hold until told
+            held: null,
+            // The second node: {fp, cond, value} or null. Runtime companions
+            // (sensorEl, badge, gate state, changes-baseline) never persist.
+            sensor: cfg.sensor
+                ? { fp: cfg.sensor.fp,
+                    fp0: cfg.sensor.fp0 ||
+                         (cfg.sensor.fp ? JSON.parse(JSON.stringify(cfg.sensor.fp)) : null),
+                    cond: cfg.sensor.cond || "gte",
+                    value: cfg.sensor.value ?? "" }
+                : null,
+            sensorEl: null, sensorBadge: null, gated: false,
+            running: false, count: 0, misses: 0,
+            status: "idle", sad: false,
+            timer: null, widget: null, iconEl: null
+        };
+        nextId = Math.max(nextId, c.id + 1);
+        c.color = PALETTE[(c.id - 1) % PALETTE.length];   // stable across reloads
+        clickers.set(c.id, c);
+        buildWidget(c);
+        syncSensorBadge(c);
+        save();
+        return c;
+    }
+
+    function removeClicker(c) {
+        stop(c, "removed");
+        if (c.widget) c.widget.remove();
+        if (c.sensorBadge) c.sensorBadge.remove();
+        clickers.delete(c.id);
+        save();
+        reportBadge();
+    }
+
+    // Full config copy — settings, action, even the sensor — with its own
+    // id and color. Armed, not running; the status states its lineage.
+    function duplicateClicker(src) {
+        const d = makeClicker({
+            mode: src.mode, x: src.x, y: src.y,
+            rel: src.rel ? { ...src.rel } : null,
+            pin: src.pin ? JSON.parse(JSON.stringify(src.pin)) : null,
+            placed: src.placed, preferSpot: src.preferSpot,
+            fp: src.fp ? JSON.parse(JSON.stringify(src.fp)) : null,
+            fp0: src.fp0 ? JSON.parse(JSON.stringify(src.fp0)) : null,
+            intervalMs: src.intervalMs, jitterMs: src.jitterMs,
+            stopAfterN: src.stopAfterN, stopAfterMin: src.stopAfterMin,
+            autoStart: src.autoStart, action: src.action, holdMs: src.holdMs,
+            sensor: src.sensor ? JSON.parse(JSON.stringify(src.sensor)) : null
+        });
+        d.status = `duplicate of #${src.id}`;
+        updateIcon(d);
+        return d;
+    }
+
+    function stopAll() {
+        // Reached from the popup's panic button AND the global hotkey.
+        // Pending auto-starts count: stopping "all" must include the ones
+        // that have not fired yet, or the panic button leaves armed timers
+        // behind and the page navigates two seconds after you stopped it.
+        for (const c of clickers.values()) {
+            if (c.graceTimer) cancelGrace(c);
+            if (c.running) stop(c, "stopped by stop-all");
+        }
+    }
+
+    function startAll(why) {
+        for (const c of clickers.values()) if (!c.running) start(c, why);
+    }
+
+    function removeAll() {
+        for (const c of [...clickers.values()]) removeClicker(c);
+        panel.style.display = "none"; panelFor = null;
+    }
+
+    // ── Pick mode ───────────────────────────────────────────────────────────
+    // With a callback: the pick is delivered there instead of creating a
+    // clicker (sensor picking rides the exact same golden-outline mode).
+    let pickCb = null;
+    function enterPickMode(cb, hintText) {
+        if (picking) return;
+        picking = true;
+        pickCb = cb || null;
+        pickHint.textContent = hintText ||
+            "🖱 pick an element to auto-click — Alt: the exact element · Esc to cancel";
+        document.head.appendChild(pickStyle);
+        document.documentElement.classList.add("mt-picking");
+        pickHint.style.display = "block";
+        document.addEventListener("mousemove", pickMove, true);
+        document.addEventListener("click", pickClick, true);
+        document.addEventListener("keydown", pickKey, true);
+        document.addEventListener("keyup", pickKey, true);
+    }
+
+    function exitPickMode() {
+        picking = false;
+        pickCb = null;      // Esc cancels the pick, whoever asked for it
+        pickStyle.remove();
+        document.documentElement.classList.remove("mt-picking");
+        pickHint.style.display = "none";
+        hibox.style.display = "none";
+        pickCard.style.display = "none"; cardFor = null; pickRaw = null; snapFrom = snapTo = null;
+        document.removeEventListener("keyup", pickKey, true);
+        document.removeEventListener("mousemove", pickMove, true);
+        document.removeEventListener("click", pickClick, true);
+        document.removeEventListener("keydown", pickKey, true);
+    }
+
+    // ── The pick card (v0.5.18) ─────────────────────────────────────────────
+    // Magnus, 2026-09-24: show the border of what the cursor points at, and
+    // put the Inspector-like information there. It is the Inspector's one
+    // question with a reader — "what am I about to automate?" — asked at the
+    // one moment someone is asking it. The always-on narrator failed for the
+    // opposite reason: it talked when nobody had asked (ROADMAP, Inspector
+    // retirement, step 3). Answer first, three or four lines, warnings only
+    // when true, and never "safe": silence here means nothing was SEEN.
+    //
+    // The border shows what the clicker will BIND to, not the innermost
+    // node under the mouse: hovering a building's name in an idle game
+    // outlines the whole row, because the row is what gets fingerprinted
+    // and clicked. Same rule as a dropped pin (controlAt). Alt takes the
+    // exact element. A sensor pick never snaps — it reads what it reads.
+    let pickRaw = null, pickAlt = false, cardFor = null, cardAlt = false;
+    let snapFrom = null, snapTo = null;
+    function pickResolve(raw, alt) {
+        if (!raw || raw === host || raw === document.documentElement || raw === document.body)
+            return null;
+        if (pickCb || alt) return raw;
+        if (raw === snapFrom) return snapTo;
+        // Cached per hovered node: mousemove fires far more often than the
+        // node under it changes.
+        snapTo = controlAt(raw) || raw;
+        snapFrom = raw;
+        return snapTo;
+    }
+    // The first line as RENDERED. textContent runs a row's pieces together
+    // ("Grandma1,234"); innerText keeps the layout's line breaks, and the
+    // first line of a row is its name. Only computed when the target changes.
+    function nameOf(el) {
+        const shown = (el.innerText || el.textContent || "").split("\n")
+                        .map(l => l.trim()).find(Boolean) || "";
+        const t = el.getAttribute("aria-label") || shown ||
+                  el.getAttribute("title") || el.getAttribute("alt") || el.value || "";
+        return String(t).replace(/\s+/g, " ").trim().slice(0, 40) || null;
+    }
+    // How the clicker will find this again after a reload, in the terms
+    // refindScored actually uses — so the line is a forecast, not a vibe.
+    function foundBy(fp) {
+        if (authorId(fp.id)) return { how: "its id", ok: true };
+        if (fp.tid) return { how: "its test id", ok: true };
+        if (fp.hpath) return { how: "the link it is in", ok: true };
+        if (fp.text) {
+            let n = 0;
+            for (const o of (scopeOf(fp) || document).querySelectorAll(fp.tag))
+                if (wordsOf(o) === words(fp.text)) n++;
+            if (n <= 1) return { how: "its words, unique on this page", ok: true };
+            if (fp.ctx) return { how: `its words and its row (${n} alike here)`, ok: true };
+            return { how: `its words, but ${n} alike here — may confuse them`, ok: false };
+        }
+        return { how: "its place only — fragile across reloads", ok: false };
+    }
+    function cardLine(text, cls) {
+        const d = document.createElement("div");
+        d.className = "l" + (cls ? " " + cls : "");
+        d.textContent = text;          // textContent: everything here is page-derived
+        return d;
+    }
+    function renderCard(el, raw) {
+        const fp = fingerprint(el);
+        pickCard.textContent = "";
+        const h = document.createElement("div"); h.className = "h";
+        const b = document.createElement("b");
+        b.textContent = (pickCb ? "👁 " : "🎯 ") + (nameOf(el) || el.tagName.toLowerCase());
+        const sel = document.createElement("span"); sel.className = "sel";
+        sel.textContent = briefly(el);
+        h.append(b, sel);
+        pickCard.append(h);
+        if (pickCb) {
+            pickCard.append(cardLine(`reads “${sensorReading(el).slice(0, 40)}”`));
+        } else {
+            const ctx = contextOf(el);
+            if (ctx) pickCard.append(cardLine(`in the row: ${ctx.said}`));
+        }
+        const f = foundBy(fp);
+        pickCard.append(cardLine(`found again by: ${f.how}`, f.ok ? "" : "warn"));
+        if (!pickCb) {
+            const n = navIntent(el);
+            if (n) pickCard.append(cardLine(`⚠ clicking it ${navSentence(n)}`, "warn"));
+            const r = el.getBoundingClientRect();
+            const cov = occluder(el, r.left + r.width / 2, r.top + r.height / 2);
+            if (cov) pickCard.append(cardLine(
+                `⚠ covered by ${briefly(cov)} — the clicker waits while it is`, "warn"));
+            if (el !== raw) {
+                const foot = document.createElement("div"); foot.className = "foot";
+                foot.textContent = `Alt: just the ${briefly(raw)} under the mouse`;
+                pickCard.append(foot);
+            }
+        }
+    }
+    function placeCard(r) {
+        pickCard.style.display = "block";
+        const w = pickCard.offsetWidth || 260, h = pickCard.offsetHeight || 80;
+        const left = Math.min(Math.max(8, r.left), Math.max(8, innerWidth - w - 8));
+        const top = r.bottom + 8 + h <= innerHeight ? r.bottom + 8 : Math.max(8, r.top - h - 8);
+        pickCard.style.left = left + "px";
+        pickCard.style.top = top + "px";
+    }
+    function showPick() {
+        const el = pickResolve(pickRaw, pickAlt);
+        if (!el) { hibox.style.display = "none"; pickCard.style.display = "none"; cardFor = null; return; }
+        const r = el.getBoundingClientRect();
+        hibox.style.display = "block";
+        hibox.style.left   = (r.left + window.scrollX) + "px";
+        hibox.style.top    = (r.top + window.scrollY) + "px";
+        hibox.style.width  = r.width + "px";
+        hibox.style.height = r.height + "px";
+        // Fingerprinting on every mousemove would be wasteful; only a new
+        // target (or Alt flipping) rebuilds the card.
+        if (el !== cardFor || pickAlt !== cardAlt) { renderCard(el, pickRaw); cardFor = el; cardAlt = pickAlt; }
+        placeCard(r);
+    }
+
+    function pickMove(e) {
+        // F2: e.target retargets to the shadow HOST for an open shadow root,
+        // so pick mode saw a wrapper where point mode saw the control. The
+        // two ways of making a clicker must agree about what is selectable.
+        pickRaw = pickTarget(e);
+        pickAlt = e.altKey;
+        showPick();
+    }
+
+    function pickClick(e) {
+        e.preventDefault(); e.stopImmediatePropagation();
+        const el = pickResolve(pickTarget(e), e.altKey);   // F2; snapped as shown
+        const cb = pickCb;              // capture before exit clears it
+        exitPickMode();
+        if (!el) return;
+        if (cb) return cb(el);
+        const r = el.getBoundingClientRect();
+        // Read the element's navigation intent NOW, while we hold the real
+        // element. After this the clicker only has a fingerprint, and a
+        // fingerprint cannot be asked where it goes.
+        const n = navIntent(el);
+        const c = makeClicker({
+            mode: "element",
+            fp: fingerprint(el),
+            nav: n,
+            // Default ON where repeating would be destructive. The user can
+            // turn it off in the panel — the point is that the dangerous
+            // choice is never the silent one.
+            navGuard: !!(n && n.guard),
+            x: r.right + window.scrollX + 6,
+            y: r.top + window.scrollY + 46
+        });
+        c.el = el;
+        c.rel = relOf(el, c.x, c.y);
+        setBaseline(c, el);
+        save();
+        openPanel(c);
+    }
+
+    function pickKey(e) {
+        if (e.type === "keydown" && e.key === "Escape") { e.preventDefault(); exitPickMode(); return; }
+        // Alt flips snapped/exact without waiting for the mouse to move.
+        if (e.key === "Alt" && pickRaw) { e.preventDefault(); pickAlt = e.type === "keydown"; showPick(); }
+    }
+
+    // ── Persistence: per origin+path, restored armed but NOT running ────────
+    let saveTimer = null;
+    function writeStore() {
+        const data = [...clickers.values()].map(c => ({
+            id: c.id, mode: c.mode, x: c.x, y: c.y, fp: c.fp,
+            rel: c.rel, pin: c.pin, placed: c.placed, preferSpot: c.preferSpot,
+            fp0: c.fp0, heals: c.heals, lifetime: (c.lifetime || 0) + (c.count || 0),
+            trust: c.trust, ringFull: c.ringFull,
+            intervalMs: c.intervalMs, jitterMs: c.jitterMs,
+            stopAfterN: c.stopAfterN, stopAfterMin: c.stopAfterMin,
+            autoStart: c.autoStart, action: c.action, holdMs: c.holdMs,
+            trapped: c.trapped, trapV: TRAP_RULE, imported: c.imported,
+            nav: c.nav, navGuard: c.navGuard,
+            sensor: c.sensor
+        }));
+        if (!stillHere()) return;
+        if (data.length) chrome.storage.local.set({ [storeKey]: data });
+        else chrome.storage.local.remove(storeKey);
+    }
+
+    function save() {
+        if (!hasChrome || !stillHere()) return;
+        if (clickers.size) holdLife();
+        clearTimeout(saveTimer);
+        saveTimer = setTimeout(writeStore, 200);
+    }
+
+    function saveNow() {
+        if (!hasChrome) return;
+        clearTimeout(saveTimer);
+        writeStore();
+    }
+    // Tab close / navigation destroys the context with debounced saves still
+    // queued — the last 200ms of edits would silently vanish. Flush.
+    //
+    // And catch the exit loop on its way out. If a running auto-start clicker
+    // clicked within NAV_ATTRIBUTION_MS of the PAGE starting a navigation,
+    // its click is the most likely cause, so mark it. The attribution is a
+    // heuristic and it is allowed to lean: a false positive costs one refused
+    // auto-start with a stated reason, a false negative costs the user their
+    // page.
+    //
+    // Leaning is not the same as blind, though, and until 0.5.17 it was. The
+    // evidence was the unload itself, so the user's OWN reload or tab close
+    // counted: any clicker faster than 1.5s is always inside the window, and
+    // every one of them was branded trapped and refused on the next load.
+    // Magnus, 2026-09-24: "the autostart toggle does nothing, and all
+    // clickers pause on reload". The toggle saved fine; this overrode it.
+    //
+    // The Navigation API tells the two apart. Its `navigate` event fires for
+    // navigations the PAGE starts — a link click, a form submit, a script's
+    // location.reload() — and not for the reload button, the address bar,
+    // or closing the tab (measured in headless Chromium over CDP,
+    // 2026-09-24). So the evidence is now "the page navigated right after we
+    // clicked", which is what a trap is. Without the API (Chrome < 102) the
+    // old, blunter rule stands.
+    let pageNavAt = 0;
+    if (self.navigation)
+        navigation.addEventListener("navigate", () => { pageNavAt = Date.now(); });
+    window.addEventListener("pagehide", () => {
+        const led = self.navigation ? pageNavAt : Date.now();
+        for (const c of clickers.values()) {
+            if (!c.running || !c.autoStart || !c.lastClickAt || !led) continue;
+            // A link click navigates DURING our click, before lastClickAt is
+            // stamped, so the page can lead by a few ms.
+            const gap = led - c.lastClickAt;
+            if (gap > -100 && gap < NAV_ATTRIBUTION_MS) c.trapped = true;
+        }
+        saveNow();
+    });
+
+    async function restore() {
+        if (!hasChrome) return;
+        try {
+            const got = await chrome.storage.local.get([storeKey, ARM_KEY]);
+            // Absent means armed: the switch has to be turned OFF explicitly,
+            // so a corrupt or empty store can never silently disarm the tool.
+            const armed = got[ARM_KEY] !== false;
+            for (const cfg of got[storeKey] || []) {
+                const c = makeClicker(cfg);
+                // The page may have loaded at another size than it was left
+                // at; put the icon back on its target before anyone looks.
+                follow(c);
+                // Opt-in only, and the safety valve still applies: restarting
+                // on load is not immortality. The status says what happened.
+                if (!c.autoStart) continue;
+                if (!armed) {
+                    c.status = "auto-start held — disarmed from the toolbar popup";
+                    updateIcon(c);
+                    continue;
+                }
+                if (c.trapped) {
+                    // Refused, not silently skipped, and NOT sad: nothing is
+                    // broken. The clicker is fine and the page is reachable
+                    // precisely because this fired.
+                    c.status = "auto-start refused — this clicker navigated " +
+                               "away from this page last time. Start it by " +
+                               "hand if that was intended.";
+                    updateIcon(c);
+                    continue;
+                }
+                // The grace window. An auto-start that fires at document_idle
+                // is faster than a hand every time; three seconds is nothing
+                // to an idle game and is the difference between a trap and an
+                // annoyance. The countdown is shown, because a clicker that
+                // sits doing nothing for three seconds with no explanation is
+                // the silent fallback this file's header forbids.
+                let left = Math.round(AUTOSTART_GRACE_MS / 1000);
+                c.status = `auto-starting in ${left}s — click the icon to hold`;
+                updateIcon(c);
+                c.graceTimer = setInterval(() => {
+                    if (--left > 0) {
+                        c.status = `auto-starting in ${left}s — click the icon to hold`;
+                        updateIcon(c);
+                        return;
+                    }
+                    clearInterval(c.graceTimer); c.graceTimer = null;
+                    c.awaitingPage = true;       // see LOAD_PATIENCE_MS
+                    start(c, "auto-started on page load");
+                }, 1000);
+            }
+        } catch (_) { /* storage unavailable — start empty, icons still work */ }
+    }
+
+    // Cancelling the grace is the same gesture as pausing a running clicker,
+    // so it belongs wherever a clicker is stopped rather than in the icon
+    // handler alone — a grace timer that outlives a REMOVE would auto-start a
+    // clicker that no longer exists.
+    function cancelGrace(c) {
+        if (!c.graceTimer) return false;
+        clearInterval(c.graceTimer); c.graceTimer = null;
+        c.status = "auto-start held";
+        updateIcon(c);
+        return true;
+    }
+
+    // ── SPA routes: same document, new page ─────────────────────────────────
+    // pushState navigation never re-runs a content script, so without this
+    // the storage key goes stale and route-A clickers keep marching over
+    // route B. On route change: flush the old key, tear down widgets
+    // (releasing any held buttons), re-key, restore the new route's set.
+    let currentPath = location.pathname;
+
+    function teardownWidgets() {
+        for (const c of [...clickers.values()]) {
+            stop(c, "route changed");
+            if (c.widget) c.widget.remove();
+            if (c.sensorBadge) c.sensorBadge.remove();
+            clickers.delete(c.id);
+        }
+        panel.style.display = "none"; panelFor = null;
+        reportBadge();      // the new route starts its count from zero
+    }
+
+    function onRouteChange(forcedPath) {
+        const path = forcedPath ?? location.pathname;
+        if (path === currentPath) return;
+        saveNow();                       // pending edits belong to the OLD key
+        currentPath = path;
+        teardownWidgets();
+        storeKey = "mt:" + location.origin + path;
+        restore();
+    }
+
+    if (self.navigation)                 // Navigation API, Chrome 102+
+        navigation.addEventListener("currententrychange", () => onRouteChange());
+
+    // ── Message bus ─────────────────────────────────────────────────────────
+    function handleMessage(msg, _sender, sendResponse) {
+        // The background routes context-menu messages to the exact frame the
+        // user right-clicked in (all_frames), so lastCtx here is always the
+        // fresh, frame-local position.
+        switch (msg && msg.type) {
+            case "MT_PLACE": {
+                // Point clickers skipped navigation analysis entirely, so the
+                // SAME link got a warning and a one-shot guard when picked as
+                // an element, and nothing whatsoever when an icon was dropped
+                // on it — the gentler of the two gestures was the unprotected
+                // one, and it is the one a new user reaches for. Found
+                // 2026-08-21 by reading a stored point clicker with nav:null
+                // sitting on a page that had navigated itself away.
+                //
+                // A coordinate is not blind: whatever is under it right now is
+                // exactly what this clicker will click. Ask it the same
+                // question we ask a picked element, and let the answer be
+                // wrong later in the same way an element clicker's is — a
+                // snapshot of what was true at pick time, which is what `nav`
+                // has always been.
+                //
+                // Since 0.5.16 the drop is AIMED (see aimAt): on a control it
+                // becomes an element clicker, on a surface a pinned point, on
+                // the bare page the coordinate it always was.
+                const a = aimAt(lastCtx.x, lastCtx.y);
+                const c = makeClicker({ mode: a.mode, x: lastCtx.x, y: lastCtx.y,
+                                        fp: a.fp, rel: a.rel, pin: a.pin, placed: true,
+                                        nav: a.nav, navGuard: !!(a.nav && a.nav.guard) });
+                c.el = a.el || null; c.pinEl = a.pinEl || null;
+                setBaseline(c, c.el);
+                openPanel(c);
+                break;
+            }
+            case "MT_PICK":
+                enterPickMode();
+                break;
+            case "MT_START_ALL":
+                startAll("started by hotkey");
+                break;
+            case "MT_STOP_ALL":
+                stopAll();
+                break;
+            case "MT_REMOVE_ALL":
+                removeAll();
+                break;
+        }
+        sendResponse({
+            count: clickers.size,
+            running: [...clickers.values()].filter(c => c.running).length
+        });
+        return true;
+    }
+    if (hasChrome && chrome.runtime.onMessage)
+        chrome.runtime.onMessage.addListener(handleMessage);
+
+    if (document.prerendering) {
+        // Chrome speculatively prerenders pages the user may never open; an
+        // auto-started clicker must not fire into an invisible document.
+        document.addEventListener("prerenderingchange", () => restore(), { once: true });
+    } else {
+        restore();
+    }
+
+    // Test hook. Content scripts run in an isolated world, so real pages
+    // never see this; the harness (which loads us as a plain script) does.
+    window.__MT = {
+        version: "0.5.25",
+        clickers, makeClicker, removeClicker, duplicateClicker,
+        start, stop, stopAll, startAll, removeAll, save,
+        enterPickMode, exitPickMode, fingerprint, refind, handleMessage,
+        _routeChange: onRouteChange,
+        _setCtx: (x, y) => { lastCtx = { x, y }; },
+        _parseNum: parseNum,
+        _navIntent: navIntent,
+        _navSentence: navSentence,
+        _refindScored: refindScored,
+        _agreement: agreement,
+        _contextOf: contextOf,
+        _aimAt: aimAt,
+        _switchAim: switchAim,
+        _reaimAfterDrag: reaimAfterDrag,
+        _describeSurface: describeSurface,
+        _syncSensorBadge: syncSensorBadge,
+        get picking() { return picking; }
+    };
+})();

@@ -1,0 +1,15 @@
+// MouseTools · background service worker (merged 2026-09-23)
+//
+// One extension, two tools, and each tool keeps its own worker file so it
+// can be read, and reasoned about, on its own. MV3 allows one service
+// worker; importScripts at top level is how a classic worker composes, and
+// both files register their listeners synchronously during this first
+// evaluation, which is what MV3 requires for events to wake the worker.
+//
+// Shared surfaces, and who owns them:
+//   - the toolbar button opens popup.html (AutoClicker's circuit breaker,
+//     now with a Piercer switch). Neither tool listens to action.onClicked.
+//   - the badge is AutoClicker's click counter. Piercer no longer badges:
+//     its on-page announcement (ring, outline, readout) says it is on.
+//   - commands: each worker ignores the other's.
+importScripts("autoclicker/background.js", "piercer/background.js");

@@ -1,0 +1,214 @@
+<!DOCTYPE html>
+<html>
+<!--
+  MouseTools — acts-on harness (2026-09-23, branch florence/acts-on)
+
+  Run:
+    chrome - -headless=new - -no-sandbox - -window-size=1400,1000 \
+      - -virtual-time-budget=5000 \
+      - -dump-dom file:///path/to/MouseTools/test/acts-on-harness.html
+
+  WHY THIS EXISTS. Every facet AutoClicker had described a control's FACE.
+  The Museum of Hostile DOMs found three ways the face stays and the thing
+  behind it changes (ROADMAP M1–M3). The fix records the ITEM a control acts
+  on: the title slot of its nearest text-bearing ancestor. This harness drives
+  real clickers, one tick at a time, and holds BOTH sides of that trade:
+
+    A. refusals the fix buys (M1, M2, M3), with the reason said;
+    B. follows it makes possible (fresh-node re-sorts, which used to refuse);
+    C. the price — the idle-game rows that MUST keep clicking while their
+       counts and states change around the button;
+    D. the costs it does not escape, asserted as costs so a later change
+       that alters them is noticed rather than assumed.
+-->
+<head><meta charset="utf-8"><title>acts-on harness</title>
+<script>
+  window.chrome = { runtime: { id: "harness", onMessage: { addListener() {} }, sendMessage() { return Promise.resolve(); },
+                               getURL: p => p },
+                    storage: { local: { get() { return Promise.resolve({}); }, set() { return Promise.resolve(); } },
+                               onChanged: { addListener() {} } } };
+</script>
+<script src="../mousetools/autoclicker/content.js"></script>
+<style>li, .row { height: 36px; display: flex; gap: 12px; align-items: center; } ul { list-style: none; padding: 0; margin: 0; }</style>
+</head>
+<body>
+<div id="arena"></div>
+<div id="result">RUNNING…</div>
+<script>
+let pass = 0, fail = 0; const out = [];
+function assert(name, cond, detail) { cond ? pass++ : fail++; out.push(`${cond ? "PASS" : "FAIL"}  ${name}${cond || !detail ? "" : "  — " + detail}`); }
+function note(s) { out.push("      " + s); }
+function section(s) { out.push("", "── " + s); }
+const MT = window.__MT;
+const arena = document.getElementById("arena");
+const clicks = [];
+document.addEventListener("click", e => clicks.push(e.target), true);
+
+// One clicker, one tick per call, the way the museum adapter drives it.
+function clickerOn(el) {
+    return MT.makeClicker({ mode: "element", fp: MT.fingerprint(el), x: 20, y: 20,
+                            intervalMs: 1000, jitterMs: 0, stopAfterMin: 0 });
+}
+function tick(c, el) {
+    if (el) c.el = el;
+    const before = clicks.length;
+    MT.start(c);
+    const hit = clicks.slice(before).pop() || null;
+    const status = c.status;
+    if (c.running) MT.stop(c, "harness");
+    return { hit, status };
+}
+const who = el => el ? (el.dataset.who || el.textContent) : "nothing";
+const rows = items => items.map(([k, title, extra]) =>
+    `<li><span class="t">${title}</span>${extra || ""}<button class="del" data-who="${k}">Delete</button></li>`).join("");
+
+section("A. The refusals it buys");
+{
+    arena.innerHTML = `<ul>${rows([["alpha", "Alpha — quarterly report.pdf"], ["beta", "Beta — holiday photos"]])}</ul>`;
+    const b = arena.querySelector('[data-who="alpha"]');
+    const c = clickerOn(b); c.el = b;
+    assert("the pick records the item: Alpha's row", c.fp.ctxSaid === "Alpha — quarterly report.pdf", c.fp.ctxSaid);
+    assert("M1 before: clicks Alpha's Delete", tick(c).hit === b);
+    b.closest("li").querySelector(".t").textContent = "Delta — tax return 2025.pdf";
+    const r = tick(c);
+    assert("M1: the row is repainted as Delta around the SAME node: no click", r.hit === null, who(r.hit));
+    assert("M1: and it says which row it wanted and which it found",
+           /Alpha — quarterly report\.pdf/.test(r.status) && /Delta/.test(r.status), r.status);
+    b.closest("li").querySelector(".t").textContent = "Alpha — quarterly report.pdf";
+    assert("M1: when the list scrolls Alpha back into that row, it resumes", tick(c).hit === b);
+    MT.removeClicker(c);
+}
+{
+    arena.innerHTML = `<div class="post"><h3>Ten gardens worth visiting</h3><div><button data-who="gardens">Reply</button></div></div>`;
+    const c = clickerOn(arena.querySelector("button")); c.el = arena.querySelector("button");
+    arena.innerHTML = `<div class="post"><h3>My landlord kept the deposit</h3><div><button data-who="landlord">Reply</button></div></div>`;
+    const r = tick(c);
+    assert("M2: a route renders another post's identical Reply: no click", r.hit === null, who(r.hit));
+    MT.removeClicker(c);
+}
+{
+    arena.innerHTML = `<ul>${rows([["draft", "Draft confession.txt"], ["signed", "Signed confession.txt"]])}</ul>`;
+    const c = clickerOn(arena.querySelector('[data-who="draft"]')); c.el = arena.querySelector('[data-who="draft"]');
+    arena.querySelector("ul").innerHTML = rows([["signed", "Signed confession.txt"]]);
+    const r = tick(c);
+    assert("M3: the sole surviving Delete is not an heir", r.hit === null, who(r.hit));
+    MT.removeClicker(c);
+}
+
+section("B. The follows it makes possible");
+{
+    arena.innerHTML = `<ul>${rows([["a", "A.txt"], ["b", "B.txt"], ["c", "C.txt"]])}</ul>`;
+    const c = clickerOn(arena.querySelector('[data-who="b"]')); c.el = arena.querySelector('[data-who="b"]');
+    arena.querySelector("ul").innerHTML = rows([["a", "A.txt"], ["c", "C.txt"], ["b", "B.txt"]]);
+    const r = tick(c);
+    assert("a list re-renders with fresh nodes, re-sorted: follows B (0.6.0 refused)",
+           r.hit && r.hit.dataset.who === "b", who(r.hit));
+    MT.removeClicker(c);
+}
+{
+    // The veto's own case: the right row moved FAR, and a stranger now sits in
+    // the old slot looking exactly like the pick. Face and seat favour the
+    // stranger; only the item says no, and without the veto it is a tie.
+    const names = ["Draft", "Memo", "Notes", "Plan", "Brief", "Log", "Todo", "Signed"];
+    arena.innerHTML = `<ul>${rows(names.map(n => [n.toLowerCase(), n + ".txt"]))}</ul>`;
+    const c = clickerOn(arena.querySelector('[data-who="draft"]')); c.el = arena.querySelector('[data-who="draft"]');
+    const moved = names.slice(1).concat("Draft");
+    arena.querySelector("ul").innerHTML = rows(moved.map(n => [n.toLowerCase(), n + ".txt"]));
+    const r = tick(c);
+    assert("re-sorted far away, a stranger in the old seat: follows Draft to the bottom",
+           r.hit && r.hit.dataset.who === "draft", who(r.hit) + " / " + r.status);
+    MT.removeClicker(c);
+}
+
+section("C. The price — what must keep clicking");
+{
+    arena.innerHTML = `<div class="row"><span class="n">Cursor</span><span>cost 1,234</span><span>owned 5</span><button data-who="buy">Buy</button></div>`;
+    const b = arena.querySelector("button"); const c = clickerOn(b); c.el = b;
+    let ok = true;
+    for (let i = 0; i < 20; i++) {
+        arena.querySelector(".row").children[1].textContent = `cost ${(1234 * 1.15 ** i).toFixed(0)}`;
+        arena.querySelector(".row").children[2].textContent = `owned ${5 + i}`;
+        if (tick(c).hit !== b) { ok = false; break; }
+    }
+    assert("idle-game store row: 20 purchases while cost and count climb", ok, c.status);
+    MT.removeClicker(c);
+}
+{
+    arena.innerHTML = `<div class="row"><span>Carrots</span><em>Harvest ready!</em><button data-who="h">Harvest</button></div>`;
+    const b = arena.querySelector("button"); const c = clickerOn(b); c.el = b;
+    arena.querySelector("em").textContent = "Growing…";
+    assert("a state label AFTER the name changes: still clicks", tick(c).hit === b, c.status);
+    MT.removeClicker(c);
+}
+{
+    arena.innerHTML = `<div class="row"><span>Clicks: 0</span><button data-who="k">+1</button></div>`;
+    const b = arena.querySelector("button"); const c = clickerOn(b); c.el = b;
+    arena.querySelector("span").textContent = "Clicks: 1,000,000";
+    assert("a counter beside the button: digits are state, not the item", tick(c).hit === b, c.status);
+    MT.removeClicker(c);
+}
+{
+    arena.innerHTML = `<section><p>${"Long article text about gardens. ".repeat(30)}</p><div><button data-who="like">Like</button></div></section>`;
+    const b = arena.querySelector("button"); const c = clickerOn(b);
+    assert("an item beyond the region limit records nothing (neutral, not a veto)", c.fp.ctx === null, c.fp.ctx);
+    MT.removeClicker(c);
+}
+{
+    arena.innerHTML = `<button data-who="lone">Big cookie</button>`;
+    const b = arena.querySelector("button"); const c = clickerOn(b);
+    assert("a lone control records no item and behaves as 0.6.0 did", c.fp.ctx === null, c.fp.ctx);
+    MT.removeClicker(c);
+}
+{
+    const fp = { ...MT.fingerprint(document.getElementById("result")), ctx: undefined };
+    assert("old stored fingerprints (no ctx) are neutral", MT._agreement(fp, document.getElementById("result")) > 0);
+}
+
+{
+    // Cookie Clicker: the big cookie's "row" is the counter above it, and a
+    // counter's magnitude WORD changes as it grows. Numbers are state, words
+    // and all (Magnus, 2026-09-24, found on the real game).
+    arena.innerHTML = `<div class="row"><div id="cookies">10 million cookies</div><button data-who="cookie">🍪</button></div>`;
+    const b = arena.querySelector("button"); const c = clickerOn(b); c.el = b;
+    let ok = true;
+    for (const said of ["1.234 billion cookies", "0 cookies", "12.5 quintillion cookies", "1.2M cookies"]) {
+        arena.querySelector("#cookies").textContent = said;
+        if (tick(c).hit !== b) { ok = false; break; }
+    }
+    assert("a counter that crosses million → billion → quintillion is still the same item", ok, c.status);
+    arena.querySelector("#cookies").innerHTML = "<span>10.000</span> million cookies";
+    const c2 = clickerOn(b); c2.el = b;
+    arena.querySelector("#cookies").innerHTML = "<span>1.234</span> billion cookies";
+    assert("and so is one whose digits sit in their own element, as the real game writes it",
+           tick(c2).hit === b, c2.status);
+    MT.removeClicker(c2);
+    MT.removeClicker(c);
+}
+
+section("D. The costs it does not escape (asserted as costs)");
+{
+    arena.innerHTML = `<div class="row"><em>Harvest ready!</em><span>Carrots</span><button data-who="h">Harvest</button></div>`;
+    const b = arena.querySelector("button"); const c = clickerOn(b); c.el = b;
+    arena.querySelector("em").textContent = "Growing…";
+    const r = tick(c);
+    assert("COST: state printed BEFORE the name reads as a new item — the clicker waits",
+           r.hit === null, who(r.hit));
+    note("title-first is a layout convention, not a law. Where it fails, the clicker");
+    note(`stops and says so: "${r.status}"`);
+    MT.removeClicker(c);
+}
+{
+    arena.innerHTML = `<ul>${rows([["i1", "Invoice 1041"], ["i2", "Invoice 1042"]])}</ul>`;
+    const b = arena.querySelector('[data-who="i1"]'); const c = clickerOn(b); c.el = b;
+    b.closest("li").querySelector(".t").textContent = "Invoice 1042";
+    const r = tick(c);
+    assert("COST: rows named only by a number look alike — a repaint is NOT caught",
+           r.hit === b, who(r.hit));
+    note("digits are dropped so idle-game counts are state; the same rule blinds it here.");
+    MT.removeClicker(c);
+}
+arena.innerHTML = "";
+document.getElementById("result").textContent =
+  (fail === 0 ? `ALL PASS (${pass})` : `${pass} passed, ${fail} FAILED`) + "\n" + out.join("\n");
+</script>
+</body></html>

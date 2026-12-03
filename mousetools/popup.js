@@ -1,0 +1,218 @@
+// MouseTools · popup (AutoClicker's circuit breaker, plus Piercer's switch)
+//
+// Two halves, and the split is the point (v0.5.6). The top half talks to the
+// page you are on and needs it to answer. The bottom half — the arm switch
+// and the saved-pages list — talks only to storage, so it works when the page
+// does not: on a chrome:// tab, on a tab that has not refreshed, and above
+// all on a page that auto-clicks a link and takes itself away before you can
+// reach anything on it. Every previous escape route ran through the page.
+// These two do not.
+
+const ARM_KEY  = "mtcfg:armed";
+const PAGE_PFX = "mt:";
+
+(async () => {
+    const countEl   = document.getElementById("count");
+    const runningEl = document.getElementById("running");
+    const framesEl  = document.getElementById("frames");
+    const mainEl    = document.getElementById("main");
+    const offlineEl = document.getElementById("offline");
+    const armEl     = document.getElementById("arm");
+    const armNoteEl = document.getElementById("arm-note");
+    const pagesEl   = document.getElementById("pages");
+
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+
+    // ── The page half ───────────────────────────────────────────────────────
+    // With all_frames, every frame runs its own MouseTools. tabs.sendMessage
+    // broadcast returns only the FIRST frame's response — counts would lie
+    // on framed pages. executeScript(allFrames) runs in the same isolated
+    // world as the content scripts and reports per frame, honestly.
+    async function frames(op) {
+        try {
+            const results = await chrome.scripting.executeScript({
+                target: { tabId: tab.id, allFrames: true },
+                func: (op) => {
+                    const MT = window.__MT;
+                    if (!MT) return null;
+                    if (op === "stopAll")   MT.stopAll();
+                    if (op === "removeAll") MT.removeAll();
+                    return {
+                        count: MT.clickers.size,
+                        running: [...MT.clickers.values()].filter(c => c.running).length
+                    };
+                },
+                args: [op]
+            });
+            const live = results.map(r => r.result).filter(Boolean);
+            if (!live.length) throw new Error("no MouseTools in any frame");
+            return live.reduce((a, r) => ({
+                count: a.count + r.count,
+                running: a.running + r.running,
+                frames: a.frames + 1
+            }), { count: 0, running: 0, frames: 0 });
+        } catch (_) {
+            // chrome:// pages, the Web Store, or a tab needing refresh after
+            // an extension reload. Say so — silence is worse. The arm switch
+            // and the page list below stay up regardless.
+            mainEl.style.display = "none";
+            offlineEl.style.display = "block";
+            return null;
+        }
+    }
+
+    function render(s) {
+        if (!s) return;
+        countEl.textContent = s.count;
+        runningEl.textContent = s.running;
+        framesEl.textContent = s.frames > 1 ? ` · across ${s.frames} frames` : "";
+    }
+
+    document.getElementById("stop-all").addEventListener("click", async () => {
+        render(await frames("stopAll"));
+    });
+
+    // The escape hatch for a clicker whose own controls became unreachable:
+    // removal must never depend on reaching the icon.
+    document.getElementById("remove-all").addEventListener("click", async () => {
+        render(await frames("removeAll"));
+        drawPages();
+    });
+
+    // ── The storage half: works with no page at all ─────────────────────────
+    async function drawArm() {
+        const got = await chrome.storage.local.get(ARM_KEY);
+        // Absent means armed. Disarming is an explicit act, so an empty or
+        // damaged store can never leave the tool silently switched off.
+        const armed = got[ARM_KEY] !== false;
+        armEl.textContent = armed ? "◉ AUTO-START ARMED" : "○ AUTO-START DISARMED";
+        armEl.classList.toggle("off", !armed);
+        armNoteEl.textContent = armed
+            ? "Restart-on-load clickers will start themselves."
+            : "No clicker will start itself on any page. Saved clickers are "
+              + "untouched — they just wait for you.";
+        armNoteEl.classList.toggle("warn", !armed);
+    }
+
+    armEl.addEventListener("click", async () => {
+        const got = await chrome.storage.local.get(ARM_KEY);
+        const armed = got[ARM_KEY] !== false;
+        await chrome.storage.local.set({ [ARM_KEY]: !armed });
+        drawArm();
+    });
+
+    // Sound (0.5.21): a clicker's clicks play the page's own sounds. The
+    // content script mutes its tab while clickers run out of view, or always
+    // while they run when this is off. Storage only, like the arm switch.
+    const SOUND_KEY = "mtcfg:sound";
+    const soundEl = document.getElementById("sound");
+    const soundNoteEl = document.getElementById("sound-note");
+    async function drawSound() {
+        const off = (await chrome.storage.local.get(SOUND_KEY))[SOUND_KEY] === "off";
+        soundEl.textContent = off ? "🔇 SOUND OFF WHILE CLICKING" : "🔊 SOUND ON";
+        soundEl.classList.toggle("off", off);
+        soundNoteEl.textContent = off
+            ? "Tabs are muted whenever their clickers run."
+            : "Tabs are muted only while their clickers run out of view.";
+    }
+    soundEl.addEventListener("click", async () => {
+        const off = (await chrome.storage.local.get(SOUND_KEY))[SOUND_KEY] === "off";
+        await chrome.storage.local.set({ [SOUND_KEY]: off ? "on" : "off" });
+        drawSound();
+    });
+    drawSound();
+
+    // Every page that has clickers saved, listed and forgettable from here —
+    // which is the answer to "the page won't let me stay on it long enough to
+    // remove the clicker." You do not have to be on a page to clear it.
+    async function drawPages() {
+        const all = await chrome.storage.local.get(null);
+        const keys = Object.keys(all).filter(k => k.startsWith(PAGE_PFX)).sort();
+        pagesEl.textContent = "";
+        if (!keys.length) {
+            const d = document.createElement("div");
+            d.style.cssText = "color:#444;font-size:10px";
+            d.textContent = "none";
+            pagesEl.appendChild(d);
+            return;
+        }
+        for (const k of keys) {
+            const n = Array.isArray(all[k]) ? all[k].length : 0;
+            if (!n) continue;
+            const row = document.createElement("div");
+            row.className = "prow";
+
+            const url = document.createElement("span");
+            url.className = "purl";
+            // textContent, never innerHTML: this string comes from a page the
+            // user visited and is not ours to trust.
+            url.textContent = k.slice(PAGE_PFX.length);
+            url.title = url.textContent;
+
+            const num = document.createElement("span");
+            num.className = "pn";
+            num.textContent = n;
+
+            const del = document.createElement("button");
+            del.textContent = "forget";
+            del.addEventListener("click", async () => {
+                await chrome.storage.local.remove(k);
+                drawPages();
+                // If we just cleared the page we are standing on, its live
+                // clickers are still in the DOM — say nothing false about it.
+                render(await frames("state"));
+            });
+
+            row.append(url, num, del);
+            pagesEl.appendChild(row);
+        }
+    }
+
+    // The popup stays a circuit breaker on purpose (CONSULTATIONS #12). The
+    // management surface — per-clicker removal, import, export — is a full
+    // tab, because it is where you go to FIND something, not to kill it.
+    document.getElementById("manage").addEventListener("click", () => {
+        chrome.runtime.openOptionsPage();
+        window.close();
+    });
+
+    // ── Piercer (merged 2026-09-23) ─────────────────────────────────────────
+    // The page is the truth about whether Piercer is on: the worker's memory
+    // dies whenever MV3 idles it out, the content script's does not. So read
+    // the top frame, and send an ABSOLUTE on/off for the worker to broadcast
+    // to every frame.
+    const pierceEl = document.getElementById("pierce");
+    async function pierceState() {
+        try {
+            const [r] = await chrome.scripting.executeScript({
+                target: { tabId: tab.id, frameIds: [0] },
+                func: () => window.__MTP ? window.__MTP.active : null
+            });
+            return r ? r.result : null;
+        } catch (_) { return null; }
+    }
+    async function drawPierce() {
+        const on = await pierceState();
+        pierceEl.disabled = on === null;
+        pierceEl.classList.toggle("on", on === true);
+        pierceEl.textContent = on === null ? "not available on this page"
+                             : on ? "◉ PIERCING — turn off" : "○ PIERCER OFF — turn on";
+    }
+    pierceEl.addEventListener("click", async () => {
+        const on = await pierceState();
+        if (on === null) return;
+        await chrome.runtime.sendMessage({ type: "MTP_SETTAB", tabId: tab.id, on: !on });
+        setTimeout(drawPierce, 80);
+    });
+
+    render(await frames("state"));
+    drawPierce();
+    drawArm();
+    drawPages();
+
+    const live = setInterval(async () => {
+        const s = await frames("state");
+        if (!s) { clearInterval(live); return; }
+        render(s);
+    }, 1000);
+})();

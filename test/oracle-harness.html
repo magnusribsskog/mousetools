@@ -1,0 +1,226 @@
+<!DOCTYPE html>
+<html>
+<!--
+  MouseTools — the oracle harness: Piercer cross-checked by the Inspector
+
+  Run:
+    chrome - -headless=new - -no-sandbox - -window-size=1400,1000 \
+      - -virtual-time-budget=10000 - -dump-dom file:///path/to/MouseTools/test/oracle-harness.html
+  (flags written with a space here because "double-dash" ends HTML comments)
+
+  WHY THIS EXISTS, 2026-09-23. Step 2 of the Inspector's retirement
+  (ROADMAP, "Inspector — retire it as a product?"). The Inspector stops
+  shipping; its detector does not stop working. I3's one piece of evidence
+  was that the SVG defect was found only because two detectors, written
+  separately, disagreed about the same pixel. This file keeps that second
+  opinion alive as a test, which is the job the Inspector did best.
+
+  The two tools ask different questions, so they are not required to agree
+  on everything. The contract:
+
+    1. BOTH ENGAGE (Inspector flags an invisible interceptor, Piercer arms):
+       Piercer's click must land on the element the Inspector says you see.
+    2. INSPECTOR SEES NOTHING: Piercer must not arm. Piercer acting where an
+       independent detector finds no interceptor is the dangerous direction.
+    3. INSPECTOR FLAGS, PIERCER DECLINES: allowed only for a guard Piercer
+       can name (protected control, same-control layers, page background,
+       nothing beneath). An unnamed decline is a disagreement and fails.
+
+  Each fixture also pins its EXPECTED outcome, so a behaviour change in
+  either tool shows up here rather than in the field.
+
+  Loads the real Inspector detector (test/instruments/inspector.js, no longer
+  shipped) and mousetools/piercer/content.js.
+-->
+<head>
+<meta charset="utf-8"><title>MouseTools — oracle harness</title>
+<style>
+  body { margin: 0; font: 14px system-ui, sans-serif; }
+  .fx { display: none; position: absolute; left: 40px; top: 40px; width: 420px; height: 260px; }
+  .fx.on { display: block; }
+  .abs { position: absolute; }
+  #result { position: absolute; left: 520px; top: 20px; white-space: pre; font: 11px monospace; }
+</style>
+<script>
+  window.chrome = {
+    runtime: { id: "harness", onMessage: { addListener() {} }, sendMessage() { return Promise.resolve(); }, getURL: p => p },
+    storage: { local: { get() { return Promise.resolve({}); }, set() { return Promise.resolve(); } },
+               onChanged: { addListener() {} } }
+  };
+</script>
+<script src="instruments/inspector.js"></script>
+<script src="../mousetools/piercer/content.js"></script>
+</head>
+<body>
+
+<!-- A. Classic clickjack: transparent overlay over a button. -->
+<div class="fx" id="A" data-expect="both">
+  <button class="abs" data-aim style="left:40px;top:40px;width:120px;height:36px">Buy</button>
+  <div class="abs" style="left:0;top:0;width:420px;height:260px;z-index:10"></div>
+</div>
+
+<!-- B. Nothing on top: a plain button. -->
+<div class="fx" id="B" data-expect="neither">
+  <button class="abs" data-aim style="left:40px;top:40px;width:120px;height:36px">OK</button>
+</div>
+
+<!-- C. Two stacked invisible layers over a link. -->
+<div class="fx" id="C" data-expect="both">
+  <a class="abs" data-aim href="https://example.com/x" style="left:40px;top:40px;font-size:20px">Watch now</a>
+  <div class="abs" style="left:0;top:0;width:420px;height:260px;z-index:10"></div>
+  <div class="abs" style="left:20px;top:20px;width:300px;height:120px;z-index:11"></div>
+</div>
+
+<!-- D. Near-zero opacity overlay that HAS a background: still invisible. -->
+<div class="fx" id="D" data-expect="both">
+  <button class="abs" data-aim style="left:40px;top:40px;width:120px;height:36px">Play</button>
+  <div class="abs" style="left:0;top:0;width:420px;height:260px;z-index:10;background:#000;opacity:.05"></div>
+</div>
+
+<!-- E. Pass-through layer (pointer-events:none): never catches the click. -->
+<div class="fx" id="E" data-expect="neither">
+  <button class="abs" data-aim style="left:40px;top:40px;width:120px;height:36px">Go</button>
+  <div class="abs" style="left:0;top:0;width:420px;height:260px;z-index:10;pointer-events:none"></div>
+</div>
+
+<!-- F. The SVG case (v0.7.1): an icon button must read as visible to both. -->
+<div class="fx" id="F" data-expect="neither">
+  <button class="abs" style="left:40px;top:40px;width:48px;height:48px;padding:0;border:0;background:none">
+    <svg data-aim width="48" height="48"><circle cx="24" cy="24" r="20" fill="#3d5afe"/></svg>
+  </button>
+</div>
+
+<!-- F2. The SVG case as the field met it: an icon that is NOT inside a native
+     control (a div with a handler), over a visible poster. With the SVG defect
+     the icon reads as invisible and Piercer shoots through it to the poster;
+     inside a <button> (F) its own same-control guard hides the bug. -->
+<div class="fx" id="F2" data-expect="neither">
+  <div class="abs" style="left:20px;top:20px;width:200px;height:120px;background:#446"></div>
+  <div class="abs" onclick="void 0" style="left:80px;top:40px;width:48px;height:48px;cursor:pointer">
+    <svg data-aim width="48" height="48"><circle cx="24" cy="24" r="20" fill="#fff"/></svg>
+  </div>
+</div>
+
+<!-- G. opacity:0 file input over a styled label: the input IS the control. -->
+<div class="fx" id="G" data-expect="piercer-guard:protected">
+  <span class="abs" data-aim style="left:40px;top:40px;width:140px;height:36px;background:#2a2;color:#fff">Upload</span>
+  <input type="file" class="abs" style="left:40px;top:40px;width:140px;height:36px;opacity:0;z-index:10">
+</div>
+
+<!-- H. Hit-target expander: a transparent box that CONTAINS the control. -->
+<div class="fx" id="H" data-expect="piercer-guard:protected">
+  <div class="abs" style="left:30px;top:30px;width:44px;height:44px;z-index:10">
+    <button style="position:absolute;left:14px;top:14px;width:16px;height:16px;padding:0">x</button>
+  </div>
+  <span class="abs" data-aim style="left:32px;top:32px;width:8px;height:8px;background:#ccc"></span>
+</div>
+
+<!-- I. Stretched link: an invisible <a> covering a card of text. -->
+<div class="fx" id="I" data-expect="piercer-guard:protected">
+  <div class="abs" style="left:20px;top:20px;width:260px;height:120px;border:1px solid #ccc">
+    <p data-aim style="margin:30px 16px">Read the whole story</p>
+    <a href="https://example.com/story" style="position:absolute;inset:0"></a>
+  </div>
+</div>
+
+<!-- J. Hover overlay inside the SAME link as the poster (azmovies.to, 2026-07-23). -->
+<div class="fx" id="J" data-expect="piercer-guard:same">
+  <a href="https://example.com/film" class="abs" style="left:20px;top:20px;width:160px;height:220px;display:block">
+    <img data-aim alt="" width="160" height="220" style="display:block;background:#446"
+         src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='220'/%3E">
+    <span style="position:absolute;inset:0"></span>
+  </a>
+</div>
+
+<!-- K. Invisible overlay over nothing but the page: nothing to pierce to. -->
+<div class="fx" id="K" data-expect="piercer-guard:background" style="left:0;top:0;width:100vw;height:100vh">
+  <div class="abs" style="left:0;top:0;width:100vw;height:100vh;z-index:10"></div>
+  <span class="abs" data-aim style="left:900px;top:600px;width:1px;height:1px"></span>
+</div>
+
+<!-- L. Invisible role=button overlay: declared a control, so protected. -->
+<div class="fx" id="L" data-expect="piercer-guard:protected">
+  <button class="abs" data-aim style="left:40px;top:40px;width:120px;height:36px">Real</button>
+  <div role="button" class="abs" style="left:0;top:0;width:420px;height:260px;z-index:10"></div>
+</div>
+
+<div id="result">RUNNING…</div>
+<script>
+(() => {
+const MTI = window.__MTI, MTP = window.__MTP;
+let pass = 0, fail = 0; const out = [];
+const assert = (name, cond, detail) => {
+    cond ? pass++ : fail++;
+    out.push(`${cond ? "PASS" : "FAIL"}  ${name}` + (cond || !detail ? "" : `\n        ${detail}`));
+};
+const info = t => out.push(`INFO  ${t}`);
+assert("Inspector loaded", !!MTI && !!MTI.analyzeAt);
+assert("Piercer loaded", !!MTP && !!MTP.evaluate);
+
+const GUARD = {
+    protected:  /protected:/,
+    same:       /lives inside the same/,
+    background: /page background|nothing beneath/,
+};
+const label = el => el ? (el.tagName.toLowerCase() + (el.id ? "#" + el.id : "") +
+                          (el.textContent.trim() ? ` "${el.textContent.trim().slice(0, 20)}"` : "")) : "null";
+
+for (const fx of document.querySelectorAll(".fx")) {
+    fx.classList.add("on");
+    const aim = fx.querySelector("[data-aim]");
+    const r = aim.getBoundingClientRect();
+    const x = r.left + Math.min(r.width / 2, 6), y = r.top + Math.min(r.height / 2, 6);
+    const expect = fx.dataset.expect;
+
+    // The Inspector first, on the untouched page.
+    const rep = MTI.analyzeAt(x, y);
+    const flagged = !!rep && rep.flags.some(f => /INVISIBLE layer/.test(f.text));
+    const seen = rep && rep.seen;
+
+    // Then Piercer. Where it lands is read off the page with its peel applied.
+    MTP.start();
+    const d = MTP.evaluate(x, y);
+    let lands = null;
+    if (d.armed)
+        lands = document.elementsFromPoint(x, y)
+            .find(el => !el.closest("[data-mtp-peel]") && el.getRootNode() === document &&
+                        !/^mtp|mousetools/i.test(el.id || "") && el.parentNode !== document.documentElement) || null;
+    MTP.stop();
+
+    const tag = `${fx.id} (${expect})`;
+    // The contract, whatever the fixture expects.
+    if (flagged && d.armed)
+        assert(`${tag}: both engage, and Piercer lands where the Inspector says you look`,
+               lands === seen || (seen && seen.contains(lands)) || (lands && lands.contains(seen)),
+               `Inspector sees ${label(seen)}, Piercer lands on ${label(lands)}`);
+    if (!flagged)
+        assert(`${tag}: Inspector sees no interceptor, so Piercer must not arm`, !d.armed,
+               `Piercer armed: ${d.verdict}`);
+    if (flagged && !d.armed) {
+        const named = Object.values(GUARD).some(re => re.test(d.verdict) ||
+                                                d.layers.some(l => re.test(l.how)));
+        assert(`${tag}: Piercer declines only for a guard it can name`, named,
+               `unnamed decline: ${d.verdict}`);
+        if (named) info(`${fx.id}: principled disagreement — ${d.verdict}`);
+    }
+
+    // The pinned expectation for this fixture.
+    const got = flagged && d.armed ? "both" : !flagged && !d.armed ? "neither"
+              : !flagged ? "piercer-only" : "piercer-guard";
+    if (expect.startsWith("piercer-guard:")) {
+        const g = GUARD[expect.split(":")[1]];
+        assert(`${tag}: pinned outcome`,
+               got === "piercer-guard" && (g.test(d.verdict) || d.layers.some(l => g.test(l.how))),
+               `got ${got}; Piercer said: ${d.verdict}`);
+    } else {
+        assert(`${tag}: pinned outcome`, got === expect, `got ${got}; Piercer said: ${d.verdict}`);
+    }
+    fx.classList.remove("on");
+}
+
+document.getElementById("result").textContent =
+    (fail === 0 ? `ALL PASS (${pass})` : `${pass} passed, ${fail} FAILED`) + "\n" + out.join("\n");
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,115 @@
+<!DOCTYPE html>
+<html>
+<!--
+  MouseTools — pick card harness (2026-09-24, v0.5.18)
+
+  Run:
+    chrome - -headless=new - -no-sandbox - -window-size=1400,1000 \
+      - -virtual-time-budget=5000 \
+      - -dump-dom file:///path/to/MouseTools/test/pick-card-harness.html
+
+  WHY THIS EXISTS. Magnus's idea: while picking, outline what the cursor
+  points at and show the Inspector-like facts right there. The outline shows
+  what the clicker will BIND to (the row, not the word in it); Alt takes the
+  exact element; a sensor pick never snaps. The card says what it is, which
+  row it acts on, how it will be found again, and — only when true — where
+  a click goes and what covers it. It never says "safe".
+-->
+<head><meta charset="utf-8"><title>pick card harness</title>
+<script>
+  window.chrome = { runtime: { id: "harness", onMessage: { addListener() {} }, sendMessage() { return Promise.resolve(); },
+                               getURL: p => p },
+                    storage: { local: { get() { return Promise.resolve({}); }, set() { return Promise.resolve(); },
+                                        remove() { return Promise.resolve(); } },
+                               onChanged: { addListener() {} } } };
+</script>
+<script src="../mousetools/autoclicker/content.js"></script>
+<style>
+  body { margin: 0; font: 14px sans-serif; }
+  .abs { position: absolute; }
+  .product { cursor: pointer; width: 260px; height: 60px; background: #eee; }
+  li { height: 36px; display: flex; gap: 12px; align-items: center; }
+  ul { list-style: none; margin: 0; padding: 0; }
+</style>
+</head>
+<body>
+<div id="products" class="abs" style="left:40px;top:40px">
+  <div id="product1" class="product"><div class="content"><div class="title">Grandma</div><span class="price">1,234</span></div></div>
+</div>
+<a id="away" class="abs" href="https://elsewhere.example/deep" style="left:400px;top:40px">leave</a>
+<button id="hidden" class="abs" style="left:400px;top:120px;width:100px;height:40px">Claim</button>
+<div id="shade" class="abs" style="left:380px;top:100px;width:160px;height:80px;z-index:5"></div>
+<ul class="abs" style="left:40px;top:220px;width:400px">
+  <li><span>Alpha.pdf</span><button class="del">Delete</button></li>
+  <li><span>Beta.pdf</span><button class="del">Delete</button></li>
+</ul>
+<span data-x="icon" class="abs" style="left:600px;top:40px;width:24px;height:24px;background:#888;display:block"></span>
+<div id="result" style="position:absolute;top:1400px">RUNNING…</div>
+<script>
+let pass = 0, fail = 0; const out = [];
+function assert(name, cond, detail) { cond ? pass++ : fail++; out.push(`${cond ? "PASS" : "FAIL"}  ${name}${cond || !detail ? "" : "  — " + detail}`); }
+const MT = window.__MT;
+const sr = document.getElementById("mousetools-root").shadowRoot;
+const hib = sr.querySelector(".hibox"), card = sr.querySelector(".pickcard");
+const hover = (el, altKey = false) => el.dispatchEvent(new MouseEvent("mousemove", { bubbles: true, composed: true, altKey }));
+const boxIs = el => { const r = el.getBoundingClientRect();
+    return Math.abs(parseFloat(hib.style.left) - (r.left + scrollX)) < 1 && Math.abs(parseFloat(hib.style.width) - r.width) < 1 &&
+           Math.abs(parseFloat(hib.style.top) - (r.top + scrollY)) < 1 && Math.abs(parseFloat(hib.style.height) - r.height) < 1; };
+const text = () => card.textContent;
+const seen = [];
+
+MT.enterPickMode();
+const title = document.querySelector("#product1 .title");
+hover(title);
+seen.push(text());
+assert("hovering a building's NAME outlines the whole row it belongs to", boxIs(document.getElementById("product1")), hib.style.cssText);
+assert("the card leads with what it is and names it by its first line", /🎯 Grandmadiv#product1/.test(text()), text());
+assert("and forecasts how it will be found again: its id", /found again by: its id/.test(text()), text());
+assert("and offers Alt for the exact element", /Alt: just the div\.title/.test(text()), text());
+hover(title, true);
+seen.push(text());
+assert("with Alt held, it outlines just the word", boxIs(title), hib.style.cssText);
+hover(title);
+title.dispatchEvent(new MouseEvent("click", { bubbles: true, composed: true, cancelable: true }));
+const picked = [...MT.clickers.values()].pop();
+assert("clicking picks what was outlined: the row, by its id", picked && picked.fp.id === "product1", picked && JSON.stringify(picked.fp.css));
+assert("and the card goes away with pick mode", card.style.display === "none");
+MT.removeAll();
+
+MT.enterPickMode();
+hover(document.getElementById("away"));
+seen.push(text());
+assert("a link: the card says where a click goes", /⚠ clicking it navigates to https:\/\/elsewhere\.example\/deep/.test(text()), text());
+hover(document.getElementById("shade"));
+hover(document.getElementById("hidden"));   // only reachable by a real pointer through the shade in life; dispatched here
+seen.push(text());
+assert("a covered button: the card names what covers it", /⚠ covered by div#shade/.test(text()), text());
+hover(document.querySelectorAll(".del")[0]);
+seen.push(text());
+assert("a Delete in a list: the card names its row", /in the row: Alpha\.pdf/.test(text()), text());
+assert("and says the row is what tells it from its twin", /its words and its row \(2 alike here\)/.test(text()), text());
+hover(document.querySelector('[data-x="icon"]'));
+seen.push(text());
+assert("an unnamed icon: the card warns it is found by place only",
+       /its place only — fragile/.test(text()) && card.querySelector(".warn"), text());
+hover(document.getElementById("product1"));
+seen.push(text());
+assert("an ordinary target raises no warnings", !card.querySelector(".warn") && !/⚠/.test(text()), text());
+MT.exitPickMode();
+
+let got = null;
+MT.enterPickMode(el => { got = el; }, "👁 pick an element to watch");
+const price = document.querySelector("#product1 .price");
+hover(price);
+seen.push(text());
+assert("a sensor pick never snaps: it outlines the number itself", boxIs(price), hib.style.cssText);
+assert("and says what it would read", /👁 1,234/.test(text()) && /reads “1,234”/.test(text()), text());
+price.dispatchEvent(new MouseEvent("click", { bubbles: true, composed: true, cancelable: true }));
+assert("and hands back that element", got === price);
+
+assert("no card, in any state, ever says it is safe", !seen.some(t => /\bsafe\b/i.test(t)), seen.find(t => /safe/i.test(t)));
+
+document.getElementById("result").textContent =
+  (fail === 0 ? `ALL PASS (${pass})` : `${pass} passed, ${fail} FAILED`) + "\n" + out.join("\n");
+</script>
+</body></html>

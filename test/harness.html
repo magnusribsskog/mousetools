@@ -1,0 +1,1117 @@
+<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"><title>MouseTools AutoClicker — harness</title>
+<style>
+  body { font-family: monospace; background: #111; color: #ccc; }
+  #result { white-space: pre-wrap; padding: 12px; }
+  .target { position: absolute; width: 80px; height: 30px; }
+</style>
+</head>
+<body>
+
+<!-- Known geometry for point-mode clicking -->
+<button id="btn-a" class="target" style="left:100px;top:100px">TARGET A</button>
+<button id="btn-b" class="target" style="left:100px;top:200px">TARGET B</button>
+<div id="arena"></div>
+
+<div id="result" style="position:absolute; top:300px">RUNNING…</div>
+
+<script>
+// ── chrome.* stub: enough surface for content.js to consider itself home ──
+window.chrome = {
+    storage: {
+        local: {
+            _data: {},
+            // Mirrors the real signature: a string, an array of strings, or
+            // null for everything. It took only a string until v0.5.6, when
+            // restore() started asking for the page key AND the arm key in
+            // one call — a stub that is narrower than the API it stands in
+            // for reports a green suite for code that cannot run.
+            async get(keys) {
+                if (keys == null) return { ...this._data };
+                const out = {};
+                for (const k of [].concat(keys))
+                    if (this._data[k] !== undefined) out[k] = this._data[k];
+                return out;
+            },
+            async set(obj) { Object.assign(this._data, obj); },
+            async remove(key) { delete this._data[key]; }
+        }
+    },
+    runtime: { id: "harness",
+        onMessage: { addListener(fn) { this._fn = fn; } },
+        sendMessage(msg) { window.badgeMsgs.push(msg); return Promise.resolve(); }
+    }
+};
+window.badgeMsgs = [];
+
+let aClicks = 0, bClicks = 0, aDown = 0, aUp = 0, aLast = null;
+document.getElementById("btn-a").addEventListener("click", (e) => { aClicks++; aLast = e; });
+document.getElementById("btn-a").addEventListener("mousedown", () => aDown++);
+document.getElementById("btn-a").addEventListener("mouseup", () => aUp++);
+document.getElementById("btn-b").addEventListener("click", () => bClicks++);
+</script>
+
+<script src="../mousetools/autoclicker/content.js"></script>
+
+<script>
+const lines = [];
+let pass = 0, fail = 0;
+window.addEventListener("error", (e) => {
+    document.getElementById("result").textContent =
+        `HARNESS ERROR: ${e.message} @ ${e.filename}:${e.lineno}\n\n` + lines.join("\n");
+});
+window.addEventListener("unhandledrejection", (e) => {
+    document.getElementById("result").textContent =
+        `HARNESS REJECTION: ${e.reason && e.reason.stack || e.reason}\n\n` + lines.join("\n");
+});
+function assert(name, cond) {
+    lines.push(`${cond ? "PASS" : "FAIL"}  ${name}`);
+    cond ? pass++ : fail++;
+    // live progress: if the run hangs, the dump shows how far it got
+    document.getElementById("result").textContent =
+        "IN PROGRESS…\n\n" + lines.join("\n");
+}
+const wait = (ms) => new Promise(r => setTimeout(r, ms));
+const send = (type) => new Promise(res => window.__MT.handleMessage({ type }, null, res));
+
+(async () => {
+    const MT = window.__MT;
+
+    // 1 ── module loaded
+    assert("module loaded, version 0.5.25", MT && MT.version === "0.5.25");
+
+    // 2 ── MT_PLACE creates a point clicker at the remembered right-click spot
+    MT._setCtx(115, 110);   // inside TARGET A (100,100 → 180,130)
+    let res = await send("MT_PLACE");
+    assert("MT_PLACE creates a clicker", res.count === 1);
+    const c1 = [...MT.clickers.values()][0];
+    assert("clicker anchored at last right-click", c1.x === 115 && c1.y === 110);
+    // Since 0.5.16 a drop is aimed: on a button it binds to the button.
+    // The point mechanics below need a point, so c1 takes the panel's
+    // switch — which on a button sitting straight on <body> is the plain
+    // page coordinate this section was written for.
+    assert("a drop on a button binds to it (0.5.16)",
+        c1.mode === "element" && c1.fp && c1.fp.id === "btn-a");
+    MT._switchAim(c1);
+    assert("the switch makes it the spot again, at the same place",
+        c1.mode === "point" && !c1.pin && c1.x === 115 && c1.y === 110 && c1.preferSpot);
+    assert("widget rendered in shadow root",
+        !!document.getElementById("mousetools-root")
+              .shadowRoot.querySelector(".clicker"));
+    assert("safety valve defaulted on", c1.stopAfterMin === 10);
+
+    // VIRTUAL-TIME QUIRK (this Chromium build, headless --virtual-time-budget):
+    // a suspended `await` while the click engine runs WITH the config panel
+    // displayed stalls the virtual clock (probes 3/4/5/9/10/11, 2026-07-19).
+    // Engine+panel works (probe9: 33 clicks); await+panel works (probe10);
+    // it is only the triple combination, and only under virtual time — real
+    // browsers have no virtual clock. So: awaited phases run panel-closed,
+    // and a dedicated callback-style phase below covers panel-open clicking.
+    const shadow = document.getElementById("mousetools-root").shadowRoot;
+    shadow.querySelector(".b-close").click();
+
+    // 2b ── config panel clamps into the viewport (field report: right-edge
+    // clicker once stranded its own REMOVE button off-screen)
+    MT._setCtx(innerWidth - 5, 150);
+    await send("MT_PLACE");
+    const edge = [...MT.clickers.values()].pop();
+    const pr = shadow.querySelector(".panel").getBoundingClientRect();
+    assert("panel clamps into viewport at right edge",
+        pr.right <= innerWidth && pr.left >= 0 && pr.top >= 0);
+    shadow.querySelector(".b-close").click();
+    MT.removeClicker(edge);
+
+    // 3 ── point-mode clicking actually clicks what's under the point
+    c1.intervalMs = 50; c1.jitterMs = 0; c1.stopAfterN = 0;
+    MT.start(c1);
+    await wait(400);
+    MT.stop(c1, "harness stop");
+    assert(`point clicker hit TARGET A (${aClicks} clicks)`, aClicks >= 3);
+    assert("count matches reality", c1.count === aClicks);
+
+    // 4 ── stop-after-N stops at exactly N, with the reason on record
+    aClicks = 0; c1.count = 0; c1.stopAfterN = 5;
+    MT.start(c1);
+    await wait(600);
+    assert(`stop-after-N: exactly 5 (got ${aClicks})`, aClicks === 5 && !c1.running);
+    assert("stop reason is honest", /click limit/.test(c1.status));
+
+    // 5 ── element mode: anchored, and re-finds after the element is replaced
+    const btnB = document.getElementById("btn-b");
+    const c2 = MT.makeClicker({
+        mode: "element", fp: MT.fingerprint(btnB),
+        x: 300, y: 260, intervalMs: 50, stopAfterMin: 0
+    });
+    MT.start(c2);
+    await wait(300);
+    const before = bClicks;
+    assert(`element clicker hit TARGET B (${before} clicks)`, before >= 3);
+    // — replace the element: same tag+text, new identity, new location —
+    btnB.remove();
+    const btnB2 = document.createElement("button");
+    btnB2.textContent = "TARGET B";
+    document.getElementById("arena").appendChild(btnB2);
+    let b2Clicks = 0;
+    btnB2.addEventListener("click", () => b2Clicks++);
+    await wait(300);
+    MT.stop(c2, "harness stop");
+    assert(`re-found replacement element (${b2Clicks} clicks)`, b2Clicks >= 3);
+
+    // 6 ── a truly lost target stops with a sad, honest status
+    const c3 = MT.makeClicker({
+        mode: "element",
+        fp: { css: "#no-such-thing", tag: "BUTTON", id: "no-such-thing", text: "GONE" },
+        x: 400, y: 400, intervalMs: 30, stopAfterMin: 0
+    });
+    MT.start(c3);
+    await wait(1500);
+    // 0.5.22: giving up takes MAX_MISSES AND MISS_PATIENCE_MS (5s). A count
+    // alone was one second at a fast interval — shorter than a slow page.
+    assert("a lost target is not given up on within a second", c3.running);
+    await wait(4200);
+    assert("lost target gives up", !c3.running);
+    assert("lost target says why", /target element lost/.test(c3.status) && c3.sad);
+
+    // 7 ── pick mode primes and cancels
+    await send("MT_PICK");
+    assert("pick mode primes the page",
+        MT.picking && document.documentElement.classList.contains("mt-picking"));
+    MT.exitPickMode();
+    assert("pick mode exits clean",
+        !MT.picking && !document.documentElement.classList.contains("mt-picking"));
+
+    // 8 ── STOP ALL
+    MT.start(c1);
+    c1.stopAfterN = 0;
+    res = await send("MT_STOP_ALL");
+    assert("stop-all stops everything", res.running === 0 && !c1.running);
+
+    // 9 ── persistence: config survives into storage (after the debounce)
+    await wait(400);
+    const key = "mt:" + location.origin + location.pathname;
+    const stored = chrome.storage.local._data[key];
+    assert("clickers persisted to storage", Array.isArray(stored) && stored.length === 3);
+    assert("persisted config is complete",
+        stored.every(s => "intervalMs" in s && "stopAfterMin" in s && "mode" in s));
+
+    // 10 ── removal cleans up widget and storage
+    MT.removeClicker(c3);
+    await wait(300);
+    assert("removal shrinks storage",
+        chrome.storage.local._data[key].length === 2);
+
+    // 10b ── per-clicker colors, stable by id
+    const norm = (col) => { const s = document.createElement("span");
+        s.style.color = col; document.body.appendChild(s);
+        const v = getComputedStyle(s).color; s.remove(); return v; };
+    assert("successive clickers get individual colors",
+        c1.color && c2.color && c1.color !== c2.color);
+    assert("point marker dot bears the clicker color",
+        getComputedStyle(c1.widget.querySelector(".dot")).backgroundColor === norm(c1.color));
+
+    // 10c ── input grammar: right-drag moves, right-click configures, left toggles
+    const fire = (el, type, opts) => el.dispatchEvent(new PointerEvent(type,
+        { bubbles: true, cancelable: true, composed: true, ...opts }));
+    const px = c1.x;
+    fire(c1.iconEl, "pointerdown", { button: 2, pointerId: 7, clientX: px,      clientY: c1.y });
+    fire(c1.iconEl, "pointermove", { pointerId: 7,            clientX: px + 30, clientY: c1.y });
+    fire(c1.iconEl, "pointerup",   { button: 2, pointerId: 7, clientX: px + 30, clientY: c1.y });
+    assert("right-drag moves the paused marker", c1.x === px + 30);
+    assert("right-drag does not open the panel",
+        shadow.querySelector(".panel").style.display === "none");
+    fire(c1.iconEl, "pointerdown", { button: 2, pointerId: 8, clientX: c1.x, clientY: c1.y });
+    fire(c1.iconEl, "pointerup",   { button: 2, pointerId: 8, clientX: c1.x, clientY: c1.y });
+    assert("right-click without drag opens config",
+        shadow.querySelector(".panel").style.display === "block");
+    shadow.querySelector(".b-close").click();
+    c1.iconEl.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    assert("left-click resumes the paused clicker", c1.running === true);
+    c1.iconEl.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    assert("left-click again pauses it", !c1.running && /paused/.test(c1.status));
+
+    // 10c.5 ── Accessibility & Keyboard (v0.6)
+    assert("a11y: icon has tabindex=0 and role=button",
+        c1.iconEl.getAttribute("tabindex") === "0" &&
+        c1.iconEl.getAttribute("role") === "button");
+    assert("a11y: icon has dynamic aria-label",
+        c1.iconEl.hasAttribute("aria-label") && c1.iconEl.getAttribute("aria-label").includes("paused"));
+    c1.iconEl.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    assert("a11y: keyboard Enter toggles start", c1.running === true);
+    c1.iconEl.dispatchEvent(new KeyboardEvent("keydown", { key: " ", bubbles: true, cancelable: true }));
+    assert("a11y: keyboard Space toggles stop", c1.running === false);
+    c1.iconEl.dispatchEvent(new KeyboardEvent("keydown", { key: "c", bubbles: true, cancelable: true }));
+    assert("a11y: keyboard 'c' opens panel", shadow.querySelector(".panel").style.display === "block");
+    shadow.querySelector(".panel").dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    assert("a11y: Escape inside panel closes it", shadow.querySelector(".panel").style.display === "none");
+    assert("a11y: panel inputs have bound labels",
+        shadow.querySelector("label[for='mt-p-action']") !== null &&
+        shadow.querySelector("select#mt-p-action") !== null);
+
+    // 10c′ ── The Finger (v0.2): three taps, then fade to the mini colorbearer
+    MT.start(c1);
+    assert("finger: starting triggers the tap animation",
+        c1.iconEl.classList.contains("tapping"));
+    assert("finger: running glyph is the finger", c1.iconEl.textContent === "👆");
+    c1.iconEl.dispatchEvent(new Event("animationend"));
+    assert("finger: after the taps, fades to mini",
+        c1.iconEl.classList.contains("mini") && !c1.iconEl.classList.contains("tapping"));
+    await wait(400);   // the shrink is a .25s transition — let it land
+    assert("finger: mini is small and bears the clicker color",
+        getComputedStyle(c1.iconEl).width === "14px" &&
+        getComputedStyle(c1.iconEl).backgroundColor === norm(c1.color));
+    MT.stop(c1, "paused by harness");
+    assert("finger: stopping restores the full findable icon",
+        !c1.iconEl.classList.contains("mini") && c1.iconEl.textContent === "▶");
+
+    // 10d ── auto-start opt-in persists to storage
+    c1.autoStart = true;
+    MT.save();
+    await wait(400);
+    const storedC1 = chrome.storage.local._data[key].find(s => s.id === c1.id);
+    assert("auto-start opt-in persists", storedC1 && storedC1.autoStart === true);
+
+    // 10e ── hold mode: press, stay pressed, release — point and element
+    aDown = 0; aUp = 0;
+    const ch = MT.makeClicker({ mode: "point", x: 115, y: 110,
+        action: "hold", stopAfterMin: 0 });
+    MT.start(ch);
+    assert("hold: press fires mousedown and stays held",
+        aDown === 1 && aUp === 0 && ch.running);
+    assert("hold: icon shows the fist", ch.iconEl.textContent === "✊");
+    MT.stop(ch, "released by harness");
+    assert("hold: release fires mouseup", aUp === 1 && !ch.running);
+    MT.removeClicker(ch);
+
+    const ch2 = MT.makeClicker({ mode: "point", x: 115, y: 110,
+        action: "hold", holdMs: 200, stopAfterMin: 0 });
+    MT.start(ch2);
+    assert("hold: still held before time-to-press elapses", aUp === 1 && ch2.running);
+    await wait(500);
+    assert("hold: time-to-press auto-releases", aUp === 2 && !ch2.running);
+    assert("hold: auto-release says why", /released after 200ms/.test(ch2.status));
+    MT.removeClicker(ch2);
+
+    const ch3 = MT.makeClicker({ mode: "element",
+        fp: MT.fingerprint(document.getElementById("btn-a")),
+        x: 300, y: 120, action: "hold", stopAfterMin: 0 });
+    MT.start(ch3);
+    assert("hold: element mode presses too", aDown === 3 && ch3.running);
+    MT.stop(ch3, "released by harness");
+    assert("hold: element mode releases", aUp === 3);
+    MT.removeClicker(ch3);
+
+    // 10f ── platform hardening (Gemini review + verification, 2026-07-19)
+
+    // synthetic events carry true page coords even when scrolled (Chrome
+    // derives pageY from clientY IGNORING scroll for untrusted events)
+    const spacer = document.createElement("div");
+    spacer.style.height = "2000px";
+    document.body.appendChild(spacer);
+    window.scrollTo(0, 60);
+    aLast = null;
+    const cS = MT.makeClicker({ mode: "point", x: 115, y: 110,
+        intervalMs: 50, stopAfterMin: 0 });
+    MT.start(cS); MT.stop(cS, "harness"); MT.removeClicker(cS);
+    assert("synthetic click carries scroll-corrected pageY",
+        aLast && aLast.pageY === 110 && aLast.clientY === 50);
+    assert("synthetic click carries screenX",
+        aLast.screenX === aLast.clientX + (window.screenX || 0));
+    window.scrollTo(0, 0);
+    spacer.remove();
+
+    // shadow-DOM piercing: point clicker reaches the button INSIDE a
+    // web component instead of stopping at the shadow host
+    const shHost = document.createElement("div");
+    shHost.style.cssText = "position:absolute;left:500px;top:80px;width:60px;height:24px";
+    document.body.appendChild(shHost);
+    const sr = shHost.attachShadow({ mode: "open" });
+    const shBtn = document.createElement("button");
+    shBtn.style.cssText = "width:100%;height:100%";
+    sr.appendChild(shBtn);
+    let shClicks = 0;
+    shBtn.addEventListener("click", () => shClicks++);
+    const cSh = MT.makeClicker({ mode: "point", x: 515, y: 90, stopAfterMin: 0 });
+    MT.start(cSh); MT.stop(cSh, "harness"); MT.removeClicker(cSh);
+    assert("point click pierces shadow DOM to the inner button", shClicks >= 1);
+
+    // pagehide flushes the debounced save (tab close would drop the timer)
+    c1.intervalMs = 77;
+    MT.save();
+    window.dispatchEvent(new Event("pagehide"));
+    assert("pagehide flushes pending save",
+        chrome.storage.local._data[key].find(s => s.id === c1.id).intervalMs === 77);
+
+    // (iframe support is now native — all_frames + frameId routing. Each
+    // frame runs its own full MouseTools; single-frame harness can't cover
+    // the routing itself, which is field-verified.)
+
+    // SPA route change: re-key, tear down, restore per route
+    MT._routeChange("/spa-other-route");
+    assert("route change clears the old route's widgets", MT.clickers.size === 0);
+    assert("old route's clickers survive in storage",
+        Array.isArray(chrome.storage.local._data[key]) &&
+        chrome.storage.local._data[key].length >= 1);
+    MT._routeChange(location.pathname);
+    await wait(100);   // restore() reads storage async
+    assert("returning to the route restores its clickers", MT.clickers.size >= 1);
+
+    // 10g ── twin-node conditional gates (v0.3): watch THIS, click THAT
+    // Clean room first: the route test above restored an auto-started
+    // clicker that is happily clicking TARGET A and would pollute counts.
+    for (const c of [...MT.clickers.values()]) MT.removeClicker(c);
+    aClicks = 0;
+
+    const P = MT._parseNum;
+    assert("parseNum: plain, commas, first-number rule",
+        P("1,234") === 1234 && P("Gold: 87") === 87);
+    assert("parseNum: K/M suffix scales when attached",
+        P("1.2K") === 1200 && P("$3m") === 3000000);
+    assert("parseNum: suffix must not start a word",
+        P("5 Minutes") === 5 && P("100ms") === 100);
+    assert("parseNum: no number is null", P("nothing here") === null);
+
+    const counter = document.createElement("div");
+    counter.id = "counter"; counter.textContent = "87";
+    counter.style.cssText =
+        "position:absolute;left:600px;top:200px;width:60px;height:20px";
+    document.body.appendChild(counter);
+
+    const cg = MT.makeClicker({
+        mode: "element", fp: MT.fingerprint(document.getElementById("btn-a")),
+        x: 300, y: 120, intervalMs: 40, stopAfterMin: 0,
+        sensor: { fp: MT.fingerprint(counter), cond: "gte", value: "100" }
+    });
+    const badge = () => shadow.querySelector(".sensorb");
+    assert("sensor badge appears pinned to the watched element",
+        badge() && badge().style.display !== "none" &&
+        Math.abs(parseInt(badge().style.left, 10) - 652) <= 2);
+
+    MT.start(cg);
+    assert("gated at start: running, watching, NOT tapping",
+        cg.running && cg.gated && cg.iconEl.textContent === "👁" &&
+        !cg.iconEl.classList.contains("tapping"));
+    assert("gated icon goes quiet (mini), amber class on",
+        cg.iconEl.classList.contains("mini") &&
+        cg.iconEl.classList.contains("gated"));
+    assert("waiting status names reading and threshold",
+        /waiting/.test(cg.status) && cg.status.includes("87") &&
+        cg.status.includes("100"));
+    await wait(200);
+    assert("gate holds: zero clicks below threshold",
+        aClicks === 0 && cg.count === 0);
+
+    counter.textContent = "150";
+    await wait(250);
+    assert(`gate opens at threshold: clicking begins (${aClicks})`,
+        aClicks >= 2 && !cg.gated);
+    assert("gate open: glyph back to the finger", cg.iconEl.textContent === "👆");
+
+    const opened = aClicks;
+    counter.textContent = "42";
+    await wait(250);
+    assert("gate closes again below threshold",
+        cg.gated && aClicks - opened <= 1);
+    MT.stop(cg, "harness stop");
+
+    // "changes": one click per change, baseline never clicks
+    aClicks = 0;
+    cg.sensor.cond = "changes"; cg.sensor.value = "";
+    MT.start(cg);
+    await wait(200);
+    assert("changes: baseline does not click", aClicks === 0 && cg.gated);
+    counter.textContent = "43";
+    await wait(250);
+    assert("changes: one change, exactly one click", aClicks === 1 && cg.gated);
+    counter.textContent = "44";
+    await wait(250);
+    assert("changes: second change, second click", aClicks === 2);
+    MT.stop(cg, "harness stop");
+
+    // contains, case-insensitive
+    aClicks = 0;
+    cg.sensor.cond = "contains"; cg.sensor.value = "ready";
+    counter.textContent = "not yet";
+    MT.start(cg);
+    await wait(150);
+    assert("contains: gated while text absent", aClicks === 0 && cg.gated);
+    counter.textContent = "READY!";
+    await wait(250);
+    assert("contains: case-insensitive match opens the gate",
+        aClicks >= 2 && !cg.gated);
+    MT.stop(cg, "harness stop");
+
+    // an unset value is a closed gate that says what it needs
+    cg.sensor.cond = "gte"; cg.sensor.value = "";
+    MT.start(cg);
+    await wait(120);
+    assert("empty value: gate closed, status asks for a value",
+        cg.count === 0 && /needs a value/.test(cg.status));
+    MT.stop(cg, "harness stop");
+
+    // the valve outranks the gate: waiting is not immortality
+    cg.sensor.value = "999999";
+    counter.textContent = "1";
+    cg.stopAfterMin = 0.001;                    // 60ms, engine ticks at 40ms
+    MT.start(cg);
+    await wait(400);
+    assert("safety valve fires while gated",
+        !cg.running && /time limit/.test(cg.status));
+    cg.stopAfterMin = 0;
+
+    // a LOST sensor is a fault, not a wait: no clicking on a guess
+    aClicks = 0;
+    cg.sensor = { fp: { css: "#gone-sensor", tag: "DIV", id: "gone-sensor",
+                        text: "" }, cond: "gte", value: "1" };
+    cg.sensorEl = null;
+    MT.start(cg);
+    await wait(5600);                           // MAX_MISSES and MISS_PATIENCE_MS (0.5.22)
+    assert("lost sensor: zero clicks on a guess", aClicks === 0);
+    assert("lost sensor gives up sad and says why",
+        !cg.running && cg.sad && /sensor element lost/.test(cg.status));
+
+    // persistence: the second node survives storage
+    cg.sensor = { fp: MT.fingerprint(counter), cond: "lte", value: "10" };
+    MT.save();
+    await wait(400);
+    const sg = chrome.storage.local._data[key].find(s => s.id === cg.id);
+    assert("sensor persists with fp + cond + value",
+        sg && sg.sensor && sg.sensor.cond === "lte" && sg.sensor.value === "10" &&
+        sg.sensor.fp && sg.sensor.fp.id === "counter");
+
+    // panel: sensor rows, live reading, clear, re-pick via pick mode
+    MT._syncSensorBadge(cg);
+    const fireP = (el, type, opts) => el.dispatchEvent(new PointerEvent(type,
+        { bubbles: true, cancelable: true, composed: true, ...opts }));
+    fireP(cg.iconEl, "pointerdown", { button: 2, pointerId: 9, clientX: cg.x, clientY: cg.y });
+    fireP(cg.iconEl, "pointerup",   { button: 2, pointerId: 9, clientX: cg.x, clientY: cg.y });
+    assert("panel with sensor: condition row + live reading",
+        shadow.querySelector(".panel").style.display === "block" &&
+        shadow.querySelector(".r-scond").style.display !== "none" &&
+        /reads/.test(shadow.querySelector(".r-sread").textContent));
+    assert("panel offers ✕ clear",
+        shadow.querySelector(".p-spick").textContent.includes("clear"));
+
+    shadow.querySelector(".b-close").click();
+    badge().dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    assert("sensor badge click opens the owner's panel",
+        shadow.querySelector(".panel").style.display === "block");
+
+    shadow.querySelector(".p-spick").click();   // ✕ clear
+    assert("clear removes sensor, badge, and condition row",
+        !cg.sensor && !badge() &&
+        shadow.querySelector(".r-scond").style.display === "none");
+
+    shadow.querySelector(".p-spick").click();   // 👁 watch element…
+    assert("sensor pick primes with the watching hint",
+        MT.picking && /WATCH/.test(shadow.querySelector(".pickhint").textContent));
+    counter.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+    assert("picking the counter attaches the sensor",
+        !MT.picking && cg.sensor && cg.sensor.fp.id === "counter" && !!badge());
+    shadow.querySelector(".b-close").click();
+    MT.removeClicker(cg);
+    assert("removal takes the badge with it", !badge());
+    counter.remove();
+
+    // 10h ── v0.4 quality-of-life batch: stagger, hotkeys, badge, duplicate
+    aClicks = 0;
+    const fpA = MT.fingerprint(document.getElementById("btn-a"));
+
+    // stagger: same-interval starters must not fire in lockstep
+    const g1 = MT.makeClicker({ mode: "element", fp: fpA, x: 250, y: 120,
+        intervalMs: 200, stopAfterMin: 0 });
+    const g2 = MT.makeClicker({ mode: "element", fp: fpA, x: 250, y: 170,
+        intervalMs: 200, stopAfterMin: 0 });
+    const g3 = MT.makeClicker({ mode: "element", fp: fpA, x: 250, y: 220,
+        intervalMs: 350, stopAfterMin: 0 });
+    MT.start(g1);
+    assert("stagger: first starter clicks immediately", g1.count === 1);
+    MT.start(g2);
+    assert("stagger: same-interval joiner is phase-offset, and says so",
+        g2.count === 0 && /staggered 100ms/.test(g2.status));
+    MT.start(g3);
+    assert("stagger: different interval still clicks immediately", g3.count === 1);
+    await wait(150);
+    assert("stagger: offset first click lands after the phase", g2.count >= 1);
+    await send("MT_STOP_ALL");
+    assert("stop-all reason is honest", /stop-all/.test(g1.status));
+
+    // hotkeys: MT_START_ALL / MT_STOP_ALL round trip
+    let hres = null;
+    MT.handleMessage({ type: "MT_START_ALL" }, null, (x) => hres = x);
+    assert("hotkey start-all starts every idle clicker",
+        hres.running === 3 && /hotkey/.test(g3.status));
+    MT.handleMessage({ type: "MT_STOP_ALL" }, null, (x) => hres = x);
+    assert("hotkey stop-all stops them all", hres.running === 0);
+
+    // badge: this frame reports its absolute total (throttled)
+    await wait(600);
+    const lastBadge = window.badgeMsgs.filter(m => m.type === "MT_BADGE").pop();
+    assert("badge reported the frame's click total",
+        lastBadge && lastBadge.count ===
+            (g1.lifetime || 0) + g1.count + (g2.lifetime || 0) + g2.count +
+            (g3.lifetime || 0) + g3.count &&
+        lastBadge.count >= 2);
+    MT.removeClicker(g1); MT.removeClicker(g2); MT.removeClicker(g3);
+
+    // alt+right-drag duplicates; plain right-drag still moves
+    const cd = MT.makeClicker({ mode: "point", x: 115, y: 110,
+        intervalMs: 999, jitterMs: 3, stopAfterN: 7, stopAfterMin: 0 });
+    const sizeBefore = MT.clickers.size;
+    fire(cd.iconEl, "pointerdown", { button: 2, pointerId: 11, altKey: true,
+        clientX: 115, clientY: 110 });
+    fire(cd.iconEl, "pointermove", { pointerId: 11, clientX: 155, clientY: 110 });
+    fire(cd.iconEl, "pointerup",   { button: 2, pointerId: 11, clientX: 155, clientY: 110 });
+    assert("alt+right-drag pulls off a duplicate", MT.clickers.size === sizeBefore + 1);
+    const dup = [...MT.clickers.values()].pop();
+    assert("duplicate copies the config",
+        dup.intervalMs === 999 && dup.jitterMs === 3 && dup.stopAfterN === 7 &&
+        dup.mode === "point");
+    assert("duplicate lands at the drop point; original stays put",
+        dup.x === 155 && cd.x === 115);
+    assert("duplicate is armed, not running, and states its lineage",
+        !dup.running && new RegExp(`duplicate of #${cd.id}`).test(dup.status));
+    assert("duplicate gets its own color", dup.color !== cd.color);
+    fire(cd.iconEl, "pointerdown", { button: 2, pointerId: 12, clientX: 115, clientY: 110 });
+    fire(cd.iconEl, "pointermove", { pointerId: 12, clientX: 90, clientY: 110 });
+    fire(cd.iconEl, "pointerup",   { button: 2, pointerId: 12, clientX: 90, clientY: 110 });
+    assert("plain right-drag still moves, never duplicates",
+        MT.clickers.size === sizeBefore + 1 && cd.x === 90);
+    fire(cd.iconEl, "pointerdown", { button: 2, pointerId: 13, altKey: true,
+        clientX: 90, clientY: 110 });
+    fire(cd.iconEl, "pointerup",   { button: 2, pointerId: 13, clientX: 90, clientY: 110 });
+    assert("alt+right-click without drag still opens config, no duplicate",
+        MT.clickers.size === sizeBefore + 1 &&
+        shadow.querySelector(".panel").style.display === "block");
+    shadow.querySelector(".b-close").click();
+    MT.removeClicker(cd); MT.removeClicker(dup);
+
+    // 10i ── v0.5 healed fingerprints (the YT-Tuner self-healing port)
+    const lab = document.createElement("div");
+    document.body.appendChild(lab);
+    lab.innerHTML =
+        '<button id="heal-me" class="pay now" style="position:absolute;left:400px;top:60px;width:90px;height:24px">Pay now</button>' +
+        '<button id="tw1" class="tw" style="position:absolute;left:400px;top:120px;width:60px;height:20px">Twin</button>' +
+        '<button id="tw2" class="tw" style="position:absolute;left:400px;top:320px;width:60px;height:20px">Twin</button>';
+    const hm = document.getElementById("heal-me");
+
+    let hfp = MT.fingerprint(hm);
+    assert("fingerprint carries the v0.5 facets",
+        Array.isArray(hfp.classes) && hfp.classes.length === 2 &&
+        typeof hfp.cx === "number" && typeof hfp.cy === "number");
+    let rs = MT._refindScored(hfp);
+    assert("live selector: no healing needed", rs.el === hm && rs.healed === false);
+
+    hm.id = "heal-me-v2";                    // selector + id facet both die
+    rs = MT._refindScored(hfp);
+    assert("dead selector healed by facet agreement",
+        rs.el === hm && rs.healed === true && rs.score >= 2);
+    hm.id = "heal-me";
+
+    const tw2 = document.getElementById("tw2");
+    const tfp = MT.fingerprint(tw2);
+    tw2.id = "";                             // twins now identical except position
+    rs = MT._refindScored(tfp);
+    assert("twin protection: position facet picks the right twin",
+        rs.el === tw2 && rs.healed === true);
+    rs = MT._refindScored({ css: "#nope", tag: "BUTTON", id: null,
+                            text: "Twin", classes: ["tw"] });
+    assert("ambiguous twins: no rebinding on a guess", rs.el === null);
+    rs = MT._refindScored({ css: "#nope", tag: "BUTTON", id: null,
+                            text: "zzz", classes: ["now", "pay"], cx: 9999, cy: 9999 });
+    assert("one lone facet is not proof", rs.el === null);
+    rs = MT._refindScored({ css: "#nope", tag: "BUTTON", id: null,
+                            text: "Pay now", classes: ["zz"], cx: 9999, cy: 9999 });
+    assert("unique text outranks circumstance — the v0.1 re-find promise kept",
+        rs.el === hm && rs.healed === true);
+    rs = MT._refindScored({ css: "div#bogus > button", tag: "BUTTON",
+                            id: "heal-me", text: "" });
+    assert("pre-v0.5 stored fingerprint still heals via its id",
+        rs.el === hm && rs.healed === true);
+
+    // the full loop: drift mid-run → heal committed → persisted → rescued
+    let hmClicks = 0;
+    hm.addEventListener("click", () => hmClicks++);
+    const hc = MT.makeClicker({ mode: "element", fp: MT.fingerprint(hm),
+        x: 500, y: 60, intervalMs: 60, jitterMs: 0, stopAfterMin: 0 });
+    assert("clicker carries an untouched baseline fp0",
+        hc.fp0 && hc.fp0.css === hc.fp.css && hc.heals === 0);
+    MT.start(hc);
+    assert("clicks land pre-drift", hmClicks >= 1);
+
+    const hm2 = hm.cloneNode(true);          // SPA re-render: same button, new id
+    hm2.id = "heal-me-rebuilt";
+    hm.replaceWith(hm2);
+    let hm2Clicks = 0;
+    hm2.addEventListener("click", () => hm2Clicks++);
+    await wait(200);
+    assert("drift healed mid-run: clicks continue on the successor", hm2Clicks >= 1);
+    assert("heal was committed, not improvised",
+        hc.heals >= 1 && hc.fp.css !== hc.fp0.css &&
+        hc.fp.css.includes("heal-me-rebuilt"));
+    assert("healing announced in the status", /healed/.test(hc.status));
+    await wait(300);                         // storage write is debounced 200ms
+    const shc = chrome.storage.local._data[key].find(s => s.id === hc.id);
+    assert("healed fingerprint persisted with its baseline",
+        shc && shc.fp.css.includes("heal-me-rebuilt") &&
+        shc.fp0 && shc.fp0.css === "button#heal-me" && shc.heals >= 1);
+
+    const hm3 = hm2.cloneNode(true);         // A/B flip back to the original shape
+    hm3.id = "heal-me";
+    hm2.replaceWith(hm3);
+    let hm3Clicks = 0;
+    hm3.addEventListener("click", () => hm3Clicks++);
+    await wait(200);
+    assert("flip back: heals again, live fingerprint matches baseline again",
+        hm3Clicks >= 1 && hc.fp.css === hc.fp0.css && hc.heals >= 2);
+
+    // live fingerprint rots beyond scoring — the baseline still rescues it
+    Object.assign(hc.fp, { css: "#rotted", id: null, text: "zzz",
+                           classes: ["zzz"], cx: 9999, cy: 9999 });
+    hc.el = null;
+    await wait(200);
+    assert("baseline rescue: original anchor works again",
+        hc.fp.css === hc.fp0.css && /original anchor/.test(hc.status));
+    MT.stop(hc, "harness stop");
+
+    // 10j ── F1: the fast path is earned by identity, not by slot occupancy
+    const slot = document.createElement("div");
+    slot.id = "f1-slot";
+    document.body.appendChild(slot);
+    slot.innerHTML = '<button class="buy" style="position:absolute;left:600px;' +
+        'top:60px;width:80px;height:24px">Buy now</button>';
+    const orig = slot.querySelector("button");
+    const ofp = MT.fingerprint(orig);
+    rs = MT._refindScored(ofp);
+    assert("F1 tokenless element still resolves when nothing changed",
+        rs.el === orig);
+    assert("F1 a resolved-and-confirmed element is not counted as healed",
+        rs.healed === false);
+    // Same slot, same tag, different element entirely — the F1 repro.
+    slot.innerHTML = '<button class="cancel" style="position:absolute;left:600px;' +
+        'top:60px;width:80px;height:24px">Cancel subscription</button>';
+    rs = MT._refindScored(ofp);
+    assert("F1 impostor in the same DOM slot is REFUSED, not silently clicked",
+        rs.el !== slot.querySelector("button"));
+    assert("F1 refusal is reported as unproven, not as a heal",
+        rs.el === null && rs.unproven === true && rs.healed === false);
+    // An explicit token earns the short-circuit back.
+    slot.innerHTML = '<button id="f1-token" class="buy" style="position:absolute;' +
+        'left:600px;top:60px;width:80px;height:24px">Buy now</button>';
+    const tokEl = slot.querySelector("button");
+    const tokFp = MT.fingerprint(tokEl);
+    rs = MT._refindScored(tokFp);
+    assert("F1 id token earns the fast path", rs.el === tokEl && rs.healed === false);
+    slot.innerHTML = '<button data-testid="tid-x" class="buy" style="position:absolute;' +
+        'left:600px;top:60px;width:80px;height:24px">Buy now</button>';
+    const tidEl = slot.querySelector("button");
+    const tidFp = MT.fingerprint(tidEl);
+    assert("F1 data-testid is carried in the fingerprint", tidFp.tid === "tid-x");
+    rs = MT._refindScored(tidFp);
+    assert("F1 data-testid token earns the fast path",
+        rs.el === tidEl && rs.healed === false);
+    slot.innerHTML = '<button data-testid="tid-OTHER" class="buy" style="position:' +
+        'absolute;left:600px;top:60px;width:80px;height:24px">Buy now</button>';
+    rs = MT._refindScored(tidFp);
+    assert("F1 a DISAGREEING token forfeits the fast path — found, but announced",
+        rs.healed === true);
+
+    // 10k ── F4: identity debt is measured against the baseline, and spends out
+    const drift = document.createElement("div");
+    document.body.appendChild(drift);
+    drift.innerHTML = '<button class="beta" style="position:absolute;left:700px;' +
+        'top:400px;width:70px;height:22px">Beta</button>';
+    const dEl = drift.querySelector("button");
+    const liveFp = MT.fingerprint(dEl);
+    const baseline = { css: "button#long-gone", tag: "BUTTON", id: "long-gone",
+                       tid: null, text: "Alpha", classes: ["alpha"],
+                       cx: 20, cy: 20 };
+    assert("F4 agreement with a stranger is zero",
+        MT._agreement(baseline, dEl) === 0);
+    assert("F4 agreement with itself is high",
+        MT._agreement(liveFp, dEl) >= 2);
+    const dc = MT.makeClicker({ mode: "element",
+        fp: { css: "#dead-selector", tag: "BUTTON", id: null, tid: null,
+              text: "Beta", classes: ["beta"], cx: liveFp.cx, cy: liveFp.cy },
+        fp0: baseline, x: 760, y: 400,
+        intervalMs: 60, jitterMs: 0, stopAfterMin: 0 });
+    let dClicks = 0;
+    dEl.addEventListener("click", () => dClicks++);
+    MT.start(dc);
+    await wait(150);
+    assert("F4 a heal that walks away from the baseline STOPS the clicker",
+        dc.running === false);
+    assert("F4 the stop says identity exhausted", /identity exhausted/.test(dc.status));
+    assert("F4 the rejected successor was never clicked", dClicks === 0);
+    assert("F4 the walk was not committed to the fingerprint",
+        dc.fp.css === "#dead-selector" && (dc.heals || 0) === 0);
+    MT.removeClicker(dc);
+
+    // 10l ── F3: the badge tally is lifetime, not per-run
+    const lc = MT.makeClicker({ mode: "element", fp: MT.fingerprint(dEl),
+        x: 800, y: 400, intervalMs: 10000, jitterMs: 0, stopAfterMin: 0 });
+    lc.count = 7;
+    MT.stop(lc, "harness stop");
+    MT.start(lc);
+    assert("F3 resuming retires the per-run count into the lifetime tally",
+        lc.lifetime === 7);
+    assert("F3 the badge total never falls backwards across a resume",
+        (lc.lifetime || 0) + lc.count >= 7);
+    MT.stop(lc, "harness stop");
+    MT.removeClicker(lc);
+
+    // 10m ── F2: pick mode reaches inside open shadow roots, as point mode does
+    const wc = document.createElement("div");
+    wc.id = "f2-web-component";
+    document.body.appendChild(wc);
+    const wcRoot = wc.attachShadow({ mode: "open" });
+    wcRoot.innerHTML = '<button id="inner-ctl">Inner control</button>';
+    const innerCtl = wcRoot.getElementById("inner-ctl");
+    let picked = null;
+    MT.enterPickMode((el) => { picked = el; });
+    innerCtl.dispatchEvent(new MouseEvent("click",
+        { bubbles: true, composed: true, cancelable: true }));
+    assert("F2 pick mode anchors to the control inside the web component, " +
+           "not its wrapper", picked === innerCtl);
+
+    // sensors ride the same healing
+    const scount = document.createElement("div");
+    scount.id = "sensor-x";
+    scount.textContent = "42";
+    scount.style.cssText = "position:absolute;left:400px;top:400px";
+    document.body.appendChild(scount);
+    const gc = MT.makeClicker({ mode: "element", fp: MT.fingerprint(hm3),
+        x: 500, y: 120, intervalMs: 60, jitterMs: 0, stopAfterMin: 0,
+        sensor: { fp: MT.fingerprint(scount), cond: "gte", value: "100" } });
+    assert("sensor carries its own baseline",
+        gc.sensor.fp0 && gc.sensor.fp0.css === gc.sensor.fp.css);
+    MT.start(gc);
+    await wait(100);
+    assert("gated on the live sensor", gc.gated === true);
+    const scount2 = scount.cloneNode(true);  // sensor node re-rendered too
+    scount2.id = "sensor-y";
+    scount.replaceWith(scount2);
+    await wait(200);
+    assert("sensor drift healed: gate keeps evaluating, no false loss",
+        gc.gated === true && gc.heals >= 1 &&
+        gc.sensor.fp.css.includes("sensor-y"));
+    scount2.textContent = "150";
+    await wait(200);
+    assert("healed sensor still opens the gate", gc.gated === false);
+    MT.stop(gc, "harness stop");
+    MT.removeClicker(hc); MT.removeClicker(gc);
+    scount2.remove(); lab.remove();
+
+    // 11 ── engine WITH the config panel open (callback style: no suspended
+    // await may exist during this phase — see virtual-time quirk note above)
+    aClicks = 0;
+    MT._setCtx(115, 110);
+    await send("MT_PLACE");            // opens the panel and leaves it open
+    const c4 = [...MT.clickers.values()].pop();
+    c4.intervalMs = 50; c4.jitterMs = 0; c4.stopAfterN = 0;
+    MT.start(c4);
+    setTimeout(() => {
+        // regression: the toggle button restyles b-start↔b-stop while running;
+        // finding it by the mutable class crashed refreshPanel (fixed: .p-toggle)
+        const tog = shadow.querySelector(".p-toggle");
+        assert("panel toggle shows STOP while running", tog && tog.textContent === "STOP");
+        MT.stop(c4, "harness stop");
+        assert("panel toggle back to START after stop", tog.textContent === "START");
+        assert(`clicks land while config panel is open (${aClicks})`, aClicks >= 3);
+        assert("panel stayed open through the run",
+            shadow.querySelector(".panel").style.display !== "none");
+
+        // 12 ── REMOVE ALL: the popup escape hatch clears everything
+        MT.handleMessage({ type: "MT_REMOVE_ALL" }, null, () => {});
+        setTimeout(() => {   // storage write is debounced 200ms
+            assert("remove-all clears every clicker", MT.clickers.size === 0);
+            assert("remove-all closes the panel",
+                shadow.querySelector(".panel").style.display === "none");
+            assert("remove-all clears storage",
+                chrome.storage.local._data[key] === undefined);
+            phase13();
+        }, 400);
+    }, 400);
+
+    // 13 ── the exit-loop guard (v0.5.6)
+    // Restore is driven through _routeChange, which re-keys storage and
+    // re-runs restore() — the same path a real page load takes, without
+    // needing one. Each sub-phase uses its OWN path so the previous one's
+    // debounced write cannot bleed into it.
+    function phase13() {
+        const ARM = "mtcfg:armed";
+        const S = chrome.storage.local._data;
+        const fpA = { css: "#btn-a", tag: "BUTTON", id: "btn-a", text: "TARGET A" };
+        const seed = (path, extra) => {
+            S["mt:" + location.origin + path] = [Object.assign({
+                id: 900, mode: "element", fp: fpA, x: 500, y: 500,
+                autoStart: true, intervalMs: 50, stopAfterMin: 0
+            }, extra)];
+        };
+
+        // 13a ── disarmed globally: nothing starts itself, anywhere
+        S[ARM] = false;
+        seed("/trap-a");
+        MT._routeChange("/trap-a");
+        setTimeout(() => {
+            const c = [...MT.clickers.values()][0];
+            assert("disarmed: the clicker is still restored", !!c);
+            assert("disarmed: it does not run", c && !c.running);
+            assert("disarmed: no auto-start is left pending", c && !c.graceTimer);
+            assert("disarmed: the status says why", c && /disarmed/.test(c.status));
+
+            // 13b ── armed again, but this clicker navigated away last time
+            S[ARM] = true;
+            seed("/trap-b", { trapped: true, trapV: 2 });   // set under the 0.5.17 rule; unmarked flags are legacy and dropped
+            MT._routeChange("/trap-b");
+            setTimeout(() => {
+                const t = [...MT.clickers.values()][0];
+                assert("trapped: does not auto-start", t && !t.running);
+                assert("trapped: no grace pending either", t && !t.graceTimer);
+                assert("trapped: the status names the reason",
+                    t && /navigated away/.test(t.status));
+                assert("trapped: not marked as a fault — nothing is broken",
+                    t && !t.sad);
+                // Starting by hand is the documented undo, and it must clear
+                // the mark or the refusal is permanent.
+                MT.start(t);
+                assert("trapped: a manual start clears the mark", !t.trapped);
+                MT.stop(t, "harness stop");
+
+                // 13c ── armed, untrapped: the grace window
+                seed("/trap-c");
+                MT._routeChange("/trap-c");
+                setTimeout(() => {
+                    const g = [...MT.clickers.values()][0];
+                    assert("grace: does not click instantly on load",
+                        g && !g.running);
+                    assert("grace: an auto-start is pending", g && !!g.graceTimer);
+                    assert("grace: the countdown is shown, not silent",
+                        g && /auto-starting in/.test(g.status));
+                    // The panic button has to reach a click that has not
+                    // happened yet, or it is not a panic button.
+                    MT.stopAll();
+                    assert("grace: STOP ALL cancels the pending auto-start",
+                        g && !g.graceTimer && !g.running);
+
+                    // 13d ── left alone, it does eventually start
+                    seed("/trap-d");
+                    MT._routeChange("/trap-d");
+                    setTimeout(() => {
+                        const d = [...MT.clickers.values()][0];
+                        assert("grace: starts once the window elapses",
+                            d && d.running);
+                        assert("grace: and says it auto-started",
+                            d && /auto-started/.test(d.status));
+                        MT.stopAll();
+
+                        // 14 ── imported clickers refuse their first start
+                        // (CONSULTATIONS #6: a fingerprint written against
+                        // someone else's page is a description of something
+                        // to click on YOURS)
+                        S["mt:" + location.origin + "/imp"] = [{
+                            id: 950, mode: "element", fp: fpA, x: 500, y: 500,
+                            autoStart: false, intervalMs: 50, stopAfterMin: 0,
+                            imported: true
+                        }];
+                        MT._routeChange("/imp");
+                        setTimeout(() => {
+                            const i = [...MT.clickers.values()][0];
+                            assert("imported: restored, not running", i && !i.running);
+                            MT.start(i);
+                            assert("imported: first start is refused", !i.running);
+                            assert("imported: and names what it would click",
+                                i && /will click/.test(i.status)
+                                  && i.status.includes("TARGET A"));
+                            assert("imported: the flag is spent, not sticky", i && !i.imported);
+                            MT.start(i);
+                            assert("imported: the second start actually runs", i && i.running);
+                            MT.stopAll();
+                            phase15();
+                        }, 200);
+                    }, 4200);   // AUTOSTART_GRACE_MS is 3000
+                }, 200);
+            }, 200);
+        }, 200);
+    }
+    // 15 ── navigation intent (v0.5.8)
+    // The classification half is pure and testable here. The BEHAVIOUR half
+    // (wait for quiet, settle, click once) is timing against a live
+    // MutationObserver, so it gets its own sub-phase rather than an assert.
+    function phase15() {
+        const nav = MT._navIntent;
+        const pen = document.createElement("div");
+        pen.id = "navpen";
+        // Off-screen: these must not become hit-test targets for other phases.
+        pen.style.cssText = "position:absolute;left:-9999px;top:-9999px";
+        pen.innerHTML =
+            '<a id="n-link" href="https://elsewhere.example/deep/path?q=1">go</a>' +
+            '<a id="n-frag" href="#somewhere">jump</a>' +
+            '<a id="n-blank" href="https://elsewhere.example/x" target="_blank">new</a>' +
+            '<a id="n-js" href="javascript:void 0">js</a>' +
+            '<a id="n-dl" href="/file.zip" download>save</a>' +
+            '<a id="n-mail" href="mailto:a@b.example">mail</a>' +
+            '<a id="n-wrap" href="https://elsewhere.example/y"><span id="n-inner">inner</span></a>' +
+            '<form id="n-form" action="/submitted"><button id="n-sub">go</button>' +
+            '<button id="n-btn" type="button">no</button>' +
+            '<input id="n-isub" type="submit"></form>';
+        document.body.appendChild(pen);
+        const q = (id) => document.getElementById(id);
+
+        assert("nav: a plain link navigates, and names where",
+            nav(q("n-link")) && nav(q("n-link")).kind === "link"
+            && nav(q("n-link")).guard === true
+            && /elsewhere\.example\/deep\/path/.test(nav(q("n-link")).to));
+        // The distinction that keeps the warning from crying wolf.
+        assert("nav: a same-page fragment is NOT guarded",
+            nav(q("n-frag")) && nav(q("n-frag")).kind === "anchor"
+            && nav(q("n-frag")).guard === false);
+        assert("nav: target=_blank is guarded (repeat = infinite tabs)",
+            nav(q("n-blank")) && nav(q("n-blank")).kind === "newtab"
+            && nav(q("n-blank")).guard === true);
+        assert("nav: javascript: href is not navigation", nav(q("n-js")) === null);
+        assert("nav: download saves, does not navigate", nav(q("n-dl")) === null);
+        assert("nav: mailto is guarded as a handler",
+            nav(q("n-mail")) && nav(q("n-mail")).kind === "handler");
+        assert("nav: resolves from a child of the anchor",
+            nav(q("n-inner")) && nav(q("n-inner")).kind === "link");
+        // The default everyone forgets.
+        assert("nav: a typeless button in a form SUBMITS",
+            nav(q("n-sub")) && nav(q("n-sub")).kind === "submit"
+            && /\/submitted/.test(nav(q("n-sub")).to));
+        assert("nav: input[type=submit] too",
+            nav(q("n-isub")) && nav(q("n-isub")).kind === "submit");
+        assert("nav: type=button in a form does not submit", nav(q("n-btn")) === null);
+        assert("nav: a bare element outside any link or form is unknown",
+            nav(document.getElementById("btn-a")) === null);
+        assert("nav: the sentence names the destination",
+            /elsewhere\.example/.test(MT._navSentence(nav(q("n-link")))));
+
+        // 15b ── the guarded one-shot actually behaves like one
+        aClicks = 0;
+        const g = MT.makeClicker({
+            mode: "point", x: 115, y: 110,     // over TARGET A
+            intervalMs: 30, stopAfterMin: 0,
+            nav: { kind: "link", to: "https://elsewhere.example/x", guard: true },
+            navGuard: true
+        });
+        MT.start(g);
+        assert("nav guard: does not click on start", aClicks === 0 && g.running);
+        assert("nav guard: says it is waiting", /settle/.test(g.status));
+        setTimeout(() => {
+            // quiet(800) + settle(2000), plus slack for the observer
+            assert(`nav guard: fired exactly once (got ${aClicks})`, aClicks === 1);
+            assert("nav guard: stopped itself after the one click", !g.running);
+            assert("nav guard: and said so", /fired once/.test(g.status));
+            pen.remove();
+            MT.removeAll();
+            phase16();
+        }, 4500);
+    }
+    // 16 ── F7 end to end, which the occlusion harness does NOT cover.
+    // That harness tests occluder() in isolation and always passed; this
+    // exercises the same predicate through tick(), where the field failure
+    // (Magnus, card 02) actually lives. Cover a RUNNING element clicker and
+    // it must keep running, spend no misses, and resume when uncovered.
+    // ── 17: the two gestures must agree about danger ────────────────────────
+    // "Place Clicker-Icon" built a point clicker and never asked what was
+    // under the coordinate, so dropping an icon on a link produced no warning
+    // and no one-shot guard — while PICKING that same link produced both. The
+    // safer-looking gesture was the unprotected one. Nothing tested MT_PLACE's
+    // construction, so the gap was invisible to a green harness.
+    function phase17() {
+        const a = document.createElement("a");
+        a.id = "p17-link";
+        a.href = "https://elsewhere.example/deep/path?q=1";
+        a.textContent = "go";
+        // On-screen and hit-testable: the whole point is that the coordinate
+        // resolves to a real element.
+        a.style.cssText = "position:fixed;left:40px;top:300px;z-index:9;" +
+                          "background:#fff;padding:4px";
+        document.body.appendChild(a);
+        const r = a.getBoundingClientRect();
+        const px = r.left + r.width / 2, py = r.top + r.height / 2;
+
+        MT._setCtx(px + window.scrollX, py + window.scrollY);
+        MT.handleMessage({ type: "MT_PLACE" }, null, () => {});
+        const placed = [...MT.clickers.values()].pop();
+
+        // Since 0.5.16 a drop on a link binds to the link (an element
+        // clicker); the analysis this phase guards must still happen.
+        assert("place: a pin dropped on a link is analysed at all",
+            !!(placed && placed.nav));
+        assert("place: it names the destination, like the picked one does",
+            !!(placed && placed.nav && /elsewhere\.example\/deep\/path/.test(placed.nav.to)));
+        assert("place: and defaults to the one-shot guard",
+            !!(placed && placed.navGuard === true));
+
+        // The other half of not crying wolf: dropping an icon on ordinary
+        // page furniture must stay silent, or the warning means nothing.
+        MT._setCtx(115 + window.scrollX, 110 + window.scrollY);   // over TARGET A
+        MT.handleMessage({ type: "MT_PLACE" }, null, () => {});
+        const plain = [...MT.clickers.values()].pop();
+        assert("place: a plain button gets no warning and no guard",
+            !!(plain && plain.nav === null && plain.navGuard === false));
+
+        a.remove();
+        MT.removeAll();
+    }
+
+    function phase16() {
+        aClicks = 0;
+        const btn = document.getElementById("btn-a");
+        const cov = MT.makeClicker({
+            mode: "element", fp: MT.fingerprint(btn),
+            x: 600, y: 100, intervalMs: 50, jitterMs: 0, stopAfterMin: 0
+        });
+        MT.start(cov);
+        setTimeout(() => {
+            const ranBefore = aClicks;
+            assert(`F7 e2e: clicking before the cover (${ranBefore})`, ranBefore >= 3);
+
+            // A transparent shade over the button, exactly like the field page.
+            const shade = document.createElement("div");
+            shade.id = "fieldshade";
+            const r = btn.getBoundingClientRect();
+            shade.style.cssText = "position:absolute;z-index:99;" +
+                `left:${r.left + scrollX}px;top:${r.top + scrollY}px;` +
+                `width:${r.width}px;height:${r.height}px`;
+            document.body.appendChild(shade);
+
+            setTimeout(() => {
+                const during = aClicks;
+                assert("F7 e2e: the cover stops the clicking", during === ranBefore
+                    || during === ranBefore + 1);   // one tick may be in flight
+                // The three things the field report says are wrong:
+                assert("F7 e2e: it is STILL RUNNING while covered", cov.running);
+                assert("F7 e2e: the status names the cover",
+                    /covered by/.test(cov.status));
+                assert("F7 e2e: no misses spent on a cover", cov.misses === 0);
+                // The half the field caught that no assert did: it must not
+                // LOOK like a clicker that is happily working.
+                const ic = cov.iconEl;
+                assert("F7 e2e: the icon goes amber, like a gate",
+                    ic && ic.classList.contains("gated"));
+                assert("F7 e2e: the icon says blocked, not clicking",
+                    ic && ic.textContent === "🚫");
+                assert("F7 e2e: and grows back to findable size",
+                    ic && !ic.classList.contains("mini"));
+
+                shade.remove();
+                setTimeout(() => {
+                    assert(`F7 e2e: resumes when uncovered (${aClicks} vs ${during})`,
+                        aClicks > during + 1);
+                    assert("F7 e2e: still running after resuming", cov.running);
+                    MT.removeAll();
+                    phase17();
+                    document.getElementById("result").textContent =
+                        `RESULT: ${pass} passed, ${fail} failed\n\n` + lines.join("\n");
+                }, 400);
+            }, 400);
+        }, 300);
+    }
+    // main async fn ends HERE, unsuspended; the callbacks above print RESULT
+})();
+</script>
+</body>
+</html>

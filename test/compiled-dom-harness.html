@@ -1,0 +1,311 @@
+<!DOCTYPE html>
+<html>
+<!--
+  MouseTools — compiled-DOM harness
+
+  Run:
+    chrome - -headless=new - -no-sandbox - -virtual-time-budget=10000 \
+      - -dump-dom file:///path/to/MouseTools/test/compiled-dom-harness.html
+  (flags written with a space here because "double-dash" ends HTML comments)
+
+  WHY THIS EXISTS, 2026-08-16.
+
+  The other harnesses test pages we could have written. This one tests a page
+  we could not: the DOM a modern app COMPILES. An Inspector X-ray of a Facebook
+  feed put one click under 52 layers, reached by a 53-segment selector rooted on
+  a per-load mount id, on an element with no id, no data-testid, and classes
+  that are StyleX atoms — one CSS property each, shared by thousands of
+  unrelated elements. Every facet the self-healing scorer trusts was either
+  absent or non-identifying.
+
+  The fixture below reproduces that SHAPE with invented people. It is not a
+  Facebook mock and nothing here is scraped: same structure, no real content.
+
+  It loads both extensions, because the finding spans them — the Inspector must
+  say the selector is worthless, and the AutoClicker must not heal on what is
+  left when it is.
+-->
+<head>
+<meta charset="utf-8"><title>MouseTools — compiled DOM harness</title>
+<style>
+  body { font-family: monospace; background: #111; color: #ccc; margin: 0; }
+  #result { white-space: pre-wrap; padding: 12px; position: absolute;
+            left: 500px; top: 0; font-size: 11px; }
+  #arena { position: relative; width: 400px; }
+  [data-probe] { position: absolute; left: 40px; }
+  .icon { width: 24px; height: 24px; }
+</style>
+<script>
+// ── chrome.* stub: enough surface for both content scripts to feel at home ──
+window.badgeMsgs = [];
+window.chrome = {
+    storage: { local: {
+        _data: {},
+        async get(k) { const o = {}; if (this._data[k] !== undefined) o[k] = this._data[k]; return o; },
+        async set(o) { Object.assign(this._data, o); },
+        async remove(k) { delete this._data[k]; }
+    } },
+    runtime: { id: "harness",
+        onMessage: { addListener(fn) { this._fn = fn; } },
+        sendMessage(m) { window.badgeMsgs.push(m); return Promise.resolve(); }
+    }
+};
+
+// One post of a compiled feed: wrapper-div soup, atomic classes, a role="link"
+// anchor whose href carries a per-render tracking blob, and two unlabelled
+// icon controls that share the name's classes exactly.
+window.buildFeed = function (mountId) {
+    const post = (n, handle, name) => `
+      <div><div><div class="xt0psk2"><div class="xt0psk2"><span class="xt0psk2">
+        <h4 class="x1lliihq"><span><span><span>
+          <a class="x1i10hfl xjbqb8w x1ejq31n" role="link"
+             href="https://example.social/${handle}?__cft__[0]=BLOB${n}${Math.random()}&amp;__tn__=-UC">
+            <b class="html-b xdj266r x14z9mp"><span
+               class="html-span xdj266r x14z9mp" data-probe="p${n}"
+               style="top:${n * 1000}px">${name}</span></b>
+          </a></span></span></span></h4>
+        <div class="x1n2onr6">
+          <span class="html-span xdj266r x14z9mp icon" data-probe="icon${n}"
+                style="top:${n * 1000 + 500}px"></span>
+          <span class="html-span xdj266r x14z9mp icon" data-probe="icon${n}b"
+                style="top:${n * 1000 + 560}px"></span>
+        </div>
+      </span></div></div></div></div>`;
+    // 16 posts, not 3. The facet under test is whether a class set NARROWS
+    // the document, and a three-post fixture cannot tell a name from a style:
+    // both match a handful. A real feed is long, and length is the point.
+    const posts = [post(1, "author.one.111", "Author One"),
+                   post(2, "author.two.222", "Author Two"),
+                   post(3, "author.one.111", "Author One")];
+    for (let n = 4; n <= 16; n++) posts.push(post(n, `author.${n}.x`, `Author ${n}`));
+    document.getElementById("arena").innerHTML =
+      `<div id="${mountId}"><div><div><div class="x1feed">
+         ${posts.join("")}
+         <!-- the control group: an ordinary, well-named control on the same
+              page. Its class set picks out exactly one element, so it must go
+              on healing exactly as it did before F6 was closed. -->
+         <button class="btn btn-icon-save" data-probe="save"
+                 style="position:absolute; top:14000px; left:40px;
+                        width:40px; height:40px"></button>
+       </div></div></div></div>`;
+};
+</script>
+</head>
+<body>
+
+<div id="arena"></div>
+<div id="result">RUNNING…</div>
+
+<script>window.buildFeed("mount_0_0_Qg");</script>
+<script src="../mousetools/autoclicker/content.js"></script>
+<script src="instruments/inspector.js"></script>
+<script>
+(function () {
+const lines = [];
+let pass = 0, fail = 0;
+const dump = (head) => document.getElementById("result").textContent =
+    head + "\n\n" + lines.join("\n");
+// A file:// page reports uncaught errors as a bare "Script error. @ :0", which
+// says nothing at all. Each section runs inside its own try/catch so a throw
+// names itself and the sections after it still run.
+window.addEventListener("error", e =>
+    dump(`HARNESS ERROR: ${e.message} @ ${e.filename}:${e.lineno}`));
+function assert(name, cond, detail) {
+    lines.push(`${cond ? "PASS" : "FAIL"}  ${name}` + (cond || !detail ? "" : `\n        ${detail}`));
+    cond ? pass++ : fail++;
+    dump("IN PROGRESS…");
+}
+function section(name, fn) {
+    try { fn(); }
+    catch (e) {
+        fail++;
+        lines.push(`THREW ${name}\n        ${e && e.stack ? e.stack.split("\n").slice(0, 3).join("\n        ") : e}`);
+        dump("IN PROGRESS…");
+    }
+}
+// elementsFromPoint takes CLIENT coordinates and returns nothing for a point
+// outside the viewport. The fixture is ~3.5k tall on purpose — the facets under
+// test need elements more than HEAL_NEAR_PX apart — so anything driving the
+// Inspector must scroll to the element first and then read its client rect.
+function clientMid(el) {
+    el.scrollIntoView({ block: "center" });
+    const b = el.getBoundingClientRect();
+    return [b.left + b.width / 2, b.top + b.height / 2];
+}
+const MT  = window.__MT;
+const MTI = window.__MTI;
+const probe = (p) => document.querySelector(`[data-probe="${p}"]`);
+const nameOf = (el) => el ? el.getAttribute("data-probe") : "null";
+
+// ── A. what the compiled DOM offers a fingerprint ───────────────────────────
+assert("AutoClicker loaded", MT && typeof MT.version === "string", `got ${MT && MT.version}`);   // was pinned to 0.5.4; stale since 0.5.5
+assert("Inspector v0.7.4 loaded",  MTI && MTI.version === "0.7.4", `got ${MTI && MTI.version}`);
+
+let fp1 = MT.fingerprint(probe("p1"));
+assert("no id and no data-testid on the clicked element", !fp1.id && !fp1.tid);
+assert("link path captured", fp1.hpath === "https://example.social/author.one.111",
+       `got ${fp1.hpath}`);
+assert("per-render tracking blob stripped from the path", !/BLOB|__cft__|__tn__/.test(fp1.hpath));
+// Changed 2026-09-23 (generated ids): the path no longer roots on the minted
+// mount id; the fingerprint keeps it as a reload tripwire instead.
+assert("stored css path skips the volatile mount id",
+       !/mount_0_0_Qg/.test(fp1.css), fp1.css.slice(0, 40));
+assert("...and the fingerprint keeps it as the reload tripwire",
+       fp1.gen === "mount_0_0_Qg", String(fp1.gen));
+
+// ── B. Inspector must call the selector what it is ──────────────────────────
+section("B", () => {
+    const r = MTI.analyzeAt(...clientMid(probe("p1")));
+    assert("the X-ray found something at the name", !!r && r.hit,
+           "analyzeAt returned null — the point was outside the viewport");
+    const h = MTI._selectorHealth(r);
+    assert("selector graded DEAD, not merely fragile", h.level === "dead", `level=${h.level}`);
+    assert("the reason names the generated root",
+           h.why.some(w => /mount_0_0_Qg/.test(w) && /reload|per page load/.test(w)),
+           h.why.join(" | "));
+    assert("compiler-generated classes are called out",
+           h.why.some(w => /StyleX/.test(w)), h.why.join(" | "));
+    assert("author-written classes are NOT called out as generated",
+           !MTI._hashedClassReason("html-span") && !MTI._hashedClassReason("x1feed"));
+    const kinds = h.anchors.map(a => a.kind);
+    assert("offers the link path as a durable anchor", kinds.includes("link path"),
+           JSON.stringify(h.anchors));
+    assert("offers the accessible name as a durable anchor", kinds.includes("accessible name"),
+           JSON.stringify(h.anchors));
+    // The export is the artefact someone else reads; it must carry everything.
+    const txt = MTI._reportText(r);
+    const listed = (txt.match(/^  [^ ]+ \d+\. /gm) || []).length;
+    assert("export lists the WHOLE stack, not the six on the card",
+           listed === r.stack.length, `listed ${listed} of ${r.stack.length}`);
+    assert("export carries the selector-confidence verdict",
+           /selector confidence: ✗/.test(txt));
+    assert("export carries the durable anchors", /durable anchors at this spot:/.test(txt));
+});
+
+// ── C. healing across a reload (the mount id regenerates) ───────────────────
+section("C", () => {
+    window.buildFeed("mount_0_0_Zx");
+    assert("the reload trips the wire: the minted mount id is gone",
+           document.getElementById(fp1.gen) === null);
+    const r = MT._refindScored(fp1);
+    assert("still finds the right element via the link path", r.el === probe("p1"),
+           `got ${nameOf(r.el)} score=${r.score}`);
+    assert("does not tie with the same author's other post", r.el !== probe("p3"));
+});
+
+// ── D. the element survives being renamed ───────────────────────────────────
+section("D", () => {
+    window.buildFeed("mount_0_0_Zx");
+    const fp2 = MT.fingerprint(probe("p2"));       // Author Two appears once
+    window.buildFeed("mount_0_0_Ab");
+    probe("p2").textContent = "Author Two (edited)";
+    const r = MT._refindScored(fp2);
+    assert("a renamed author is still re-found by link path", r.el === probe("p2"),
+           `got ${nameOf(r.el)} score=${r.score}`);
+});
+
+// ── E. refusals — the important half ────────────────────────────────────────
+section("E1", () => {
+    window.buildFeed("mount_0_0_Ab");
+    const fp2 = MT.fingerprint(probe("p2"));
+    window.buildFeed("mount_0_0_Cd");
+    [...document.querySelectorAll("a")]
+        .filter(a => a.href.includes("author.two"))
+        .forEach(a => a.closest("div").remove());
+    assert("refuses to heal onto a stranger when the target is gone",
+           MT._refindScored(fp2).el === null, `retargeted to ${nameOf(MT._refindScored(fp2).el)}`);
+});
+section("E2", () => {
+    window.buildFeed("mount_0_0_Cd");
+    const fpDup = MT.fingerprint(probe("p1"));     // Author One posts twice
+    window.buildFeed("mount_0_0_Ef");
+    probe("p1").textContent = "Author One (edited)";
+    assert("refuses rather than guessing between two posts by one author",
+           MT._refindScored(fpDup).el === null);
+});
+
+// ── F. F6, CLOSED — placement may corroborate, never carry ─────────────────
+// An icon control on a compiled DOM has no id, no testid, no text and no link.
+// All that is left is classes and position, and on a page like this NEITHER
+// identifies anything: the class set is worn by a crowd, and the position is a
+// slot that gets refilled. Before v0.5.4 both were worth 1 and the pair reached
+// the accept threshold with no identity evidence at all, silently retargeting
+// onto whichever stranger happened to be nearby.
+//
+// This section used to be a tripwire asserting that failure. It now asserts the
+// refusal, and section G guards the other side — that an honestly-named control
+// on an ordinary page did not lose the ability to heal.
+section("F", () => {
+    window.buildFeed("mount_0_0_Ef");
+    const fpIcon = MT.fingerprint(probe("icon1"));
+    assert("the icon offers no identifying facet whatsoever",
+           !fpIcon.id && !fpIcon.tid && !fpIcon.hpath && !fpIcon.text,
+           JSON.stringify(fpIcon));
+    assert("its class set is worn by a crowd, so it is a style not a name",
+           document.querySelectorAll(
+               "span" + fpIcon.classes.map(c => "." + CSS.escape(c)).join("")).length > 25,
+           `only ${document.querySelectorAll("span" + fpIcon.classes.map(c => "." + CSS.escape(c)).join("")).length} matches — fixture too small to test the property`);
+    window.buildFeed("mount_0_0_Gh");
+    probe("icon1").remove();                       // the real control is gone
+    const r = MT._refindScored(fpIcon);
+    assert("F6 CLOSED: refuses to retarget on placement alone", r.el === null,
+           `retargeted to ${nameOf(r.el)} at ${r.score} points`);
+});
+
+// ── G. THE PRICE OF THE FIX, paid in the open ──────────────────────────────
+// A well-named button on an ordinary page: `btn btn-icon-save`, matching
+// exactly one element in the document. It has no id, no text and no link — so
+// after F6 it is scored ENTIRELY by placement, and it no longer heals when it
+// moves. This is a real regression and it is asserted here rather than argued
+// away, because a test that hid it would make the refusal above meaningless.
+//
+// The first draft of the fix tried to spare this case by treating a class set
+// that matches exactly one element as a name worth 2. The AutoClicker harness
+// killed it in two places, and it was right to: an id is DECLARED unique by
+// the author, while a unique class set is merely OBSERVED unique right now —
+// true until a second save button ships. We do not auto-click on coincidence.
+//
+// The trade, stated plainly: refusing costs a stopped clicker that says
+// "identity exhausted" and can be re-picked in two clicks. Accepting costs
+// repeated silent clicks on whatever else moved into the neighbourhood. The
+// stakes are not symmetric, so neither is the rule.
+section("G", () => {
+    window.buildFeed("mount_0_0_Gh");
+    const fpSave = MT.fingerprint(probe("save"));
+    assert("the control has no id, no text and no link either",
+           !fpSave.id && !fpSave.tid && !fpSave.hpath && !fpSave.text,
+           JSON.stringify(fpSave));
+    assert("its class set picks out exactly one element",
+           document.querySelectorAll("button.btn.btn-icon-save").length === 1);
+    // Its stored path still resolves, so this is CONFIRMATION, not a heal —
+    // and confirmation may rest on placement, because the placement was never
+    // in question. Ordinary page life must not cost this control its target.
+    assert("it re-finds normally while nothing has moved",
+           MT._refindScored(fpSave).el === probe("save"));
+    // A PRE-EXISTING limit, recorded so the next reader does not mistake it for
+    // damage this change did: an accept needs 2 points and classes are worth 1,
+    // so a classes-only control that moves beyond HEAL_NEAR_PX falls under the
+    // threshold whatever else is true. That was so before F6 as well. Whether
+    // confirmation-in-place deserves a cheaper threshold than a heal is a real
+    // question and is NOT answered here — see ROADMAP.
+    probe("save").style.top = "14400px";            // moved beyond HEAL_NEAR_PX
+    assert("pre-existing: classes are 1 point, so a big move drops under threshold",
+           MT._refindScored(fpSave).el === null);
+    // Now the structure changes under it. The rebuild restores its position, so
+    // it scores the same 2 as before — but the mount id is gone (the tripwire,
+    // since 2026-09-23; before that the path itself died with it), which makes
+    // this a HEAL rather than a confirmation, and it has nothing to identify
+    // itself with. This is the F6 rule firing, and only the F6 rule.
+    window.buildFeed("mount_0_0_Ij");
+    const r = MT._refindScored(fpSave);
+    assert("PRICE OF F6: after a new render, a classes-only control will not heal",
+           r.el === null,
+           `healed to ${nameOf(r.el)} at ${r.score} — if this now heals, an ` +
+           `identifying facet crept back into the scorer; check what changed`);
+});
+
+dump(fail === 0 ? `ALL PASS (${pass})` : `${pass} passed, ${fail} FAILED`);
+})();
+</script>
+</body>
+</html>

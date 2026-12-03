@@ -1,0 +1,75 @@
+<!DOCTYPE html>
+<html>
+<!--
+  MouseTools — generated-id harness (2026-09-23)
+
+  Run:
+    chrome - -headless=new - -no-sandbox - -virtual-time-budget=5000 \
+      - -dump-dom file:///path/to/MouseTools/test/generated-id-harness.html
+
+  WHY THIS EXISTS. AutoClicker's fast path trusts any id as an author-declared
+  name (tokenOf). Some ids are not declared by anyone: React useId (":r3:"),
+  Ember ("ember123"), UUIDs, counters are minted per render. After a re-render
+  the same id can sit on a DIFFERENT element, and the fast path then clicks it
+  silently. The Inspector knew these shapes (generatedIdReason); AutoClicker
+  did not. This is step 1 of the Inspector retirement: its knowledge moves to
+  where the clicking happens.
+-->
+<head><meta charset="utf-8"><title>generated-id harness</title>
+<script>
+  window.chrome = { runtime: { id: "harness", onMessage: { addListener() {} }, sendMessage() { return Promise.resolve(); },
+                               getURL: p => p },
+                    storage: { local: { get() { return Promise.resolve({}); }, set() { return Promise.resolve(); } },
+                               onChanged: { addListener() {} } } };
+</script>
+<script src="../mousetools/autoclicker/content.js"></script>
+</head>
+<body>
+<div id="app">
+  <div class="row"><button id=":r3:">Save</button></div>
+  <div class="row"><button id=":r4:">Delete</button></div>
+</div>
+<div id="app2">
+  <section id="ember4417"><div><button>Send</button></div><div><button>Discard</button></div></section>
+</div>
+<div id="app3"><button id="save-draft">Keep</button><button id="discard-draft">Toss</button></div>
+<div id="result">RUNNING…</div>
+<script>
+let pass = 0, fail = 0; const out = [];
+function assert(name, cond, detail) { cond ? pass++ : fail++; out.push(`${cond ? "PASS" : "FAIL"}  ${name}${cond || !detail ? "" : "  — " + detail}`); }
+const MT = window.__MT;
+const q = s => document.querySelector(s);
+
+// 1. React useId swap: the picked "Save" is :r3:; a re-render hands :r3: to "Delete".
+const save = [...document.querySelectorAll("#app button")].find(b => b.textContent === "Save");
+const fp1 = MT.fingerprint(save);
+const del = [...document.querySelectorAll("#app button")].find(b => b.textContent === "Delete");
+save.id = ":r4:"; del.id = ":r3:";
+const r1 = MT._refindScored(fp1);
+assert("React useId swap: still clicks Save, not the new owner of :r3:",
+       r1.el === save, `got "${r1.el && r1.el.textContent}"`);
+assert("React useId swap: reported as re-proven, not a silent fast-path hit",
+       r1.el !== del);
+
+// 2. A generated ANCESTOR id must not anchor the stored path.
+const send = [...document.querySelectorAll("#app2 button")].find(b => b.textContent === "Send");
+const fp2 = MT.fingerprint(send);
+assert("css path does not root on a generated ancestor id (ember4417)",
+       !/ember4417/.test(fp2.css), fp2.css);
+q("#ember4417").id = "ember9001";
+const r2 = MT._refindScored(fp2);
+assert("after the ancestor id regenerates, Send is still found", r2.el === send,
+       `got "${r2.el && r2.el.textContent}"`);
+
+// 3. Author-written ids keep their fast path (no regression).
+const keep = q("#save-draft");
+const fp3 = MT.fingerprint(keep);
+assert("author id is still fingerprinted as a token", fp3.id === "save-draft", String(fp3.id));
+const r3 = MT._refindScored(fp3);
+assert("author id still takes the fast path", r3.el === keep && r3.healed === false,
+       `healed=${r3.healed}`);
+
+document.getElementById("result").textContent =
+  (fail === 0 ? `ALL PASS (${pass})` : `${pass} passed, ${fail} FAILED`) + "\n" + out.join("\n");
+</script>
+</body></html>

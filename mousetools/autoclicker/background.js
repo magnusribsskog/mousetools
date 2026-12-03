@@ -1,0 +1,258 @@
+// MouseTools — AutoClicker · background (imported by ../background.js)
+//
+// Three jobs: own the context menu, route the global hotkeys, and keep
+// the click-counter badge. The menu API reports WHICH item was clicked
+// but not WHERE on the page the right-click happened — the content
+// script remembers the last right-click position and pairs it with the
+// message we send here.
+
+chrome.runtime.onInstalled.addListener(() => {
+    // Menus persist across extension reloads and updates; re-creating the
+    // same ids throws "duplicate id" into runtime.lastError on every
+    // update. Clear first, create inside the callback.
+    chrome.contextMenus.removeAll(() => {
+        chrome.contextMenus.create({
+            id: "mt-place",
+            title: "Place Clicker-Icon",
+            contexts: ["page", "frame", "selection", "link", "image", "video"]
+        });
+        chrome.contextMenus.create({
+            id: "mt-pick",
+            title: "Pick element to auto-click",
+            contexts: ["page", "frame", "selection", "link", "image", "video"]
+        });
+    });
+});
+
+// ── Delivery, and saying so when it fails (v0.5.9) ──────────────────────────
+// This used to be one sendMessage with `.catch(() => {})`. The comment even
+// named the case it was swallowing — "orphaned script after a reload" — and
+// then swallowed it: you reload the extension, right-click an already-open
+// tab, pick a menu item, and NOTHING happens. No icon, no panel, no error.
+// Both menu items fail identically and invisibly, which reads as "the tool is
+// broken" rather than "this tab is stale". Found in the field 2026-08-21 by
+// Magnus, on the first card of the first field test, which is exactly where a
+// silent failure does the most damage.
+//
+// content.js:11 has forbidden this since v0.1: "a silent fallback is
+// indistinguishable from correct operation and is therefore unacceptable."
+// The rule was written about the clicking engine and it applies here too.
+//
+// Three outcomes, three different truths, and they must not be conflated:
+//   - no script yet (tab predates the install) → inject it, carry on silently,
+//     because nothing went wrong from the user's side;
+//   - script present but orphaned → we CANNOT fix it. The old isolated world
+//     still holds window.__MT_LOADED, so re-injecting hits the guard and does
+//     nothing, while the orphan's listener belongs to a dead extension
+//     context. Only a page reload clears it. So say that, on the page;
+//   - cannot inject at all (chrome://, the Web Store, the PDF viewer) → say
+//     that instead, because it is a different fact and a permanent one.
+
+function toast(tabId, frameId, text) {
+    // Injected fresh from the LIVE extension context, so it runs even when the
+    // page's own MouseTools is orphaned — which is the whole point.
+    chrome.scripting.executeScript({
+        target: { tabId, frameIds: [frameId] },
+        args: [text],
+        func: (text) => {
+            document.getElementById("mt-toast")?.remove();
+            const d = document.createElement("div");
+            d.id = "mt-toast";
+            d.textContent = text;
+            d.style.cssText =
+                "position:fixed;top:12px;left:50%;transform:translateX(-50%);" +
+                "z-index:2147483647;background:#0f0f0f;color:#ffd700;" +
+                "border:1px solid #ffd700;border-radius:6px;padding:8px 16px;" +
+                "font:12px/1.4 monospace;box-shadow:0 2px 10px rgba(0,0,0,.5);" +
+                "max-width:80vw;text-align:center";
+            document.documentElement.appendChild(d);
+            setTimeout(() => d.remove(), 6000);
+        }
+    }).catch(() => {
+        // Even the toast could not land. Nothing is left but the badge.
+        chrome.action.setBadgeText({ tabId, text: "✕" }).catch(() => {});
+        chrome.action.setTitle({ tabId, title: "MouseTools cannot run on this page." })
+            .catch(() => {});
+    });
+}
+
+async function deliver(tabId, frameId, type) {
+    try {
+        await chrome.tabs.sendMessage(tabId, { type }, { frameId });
+        return;
+    } catch (_) { /* no receiver — find out which kind */ }
+
+    let loaded;
+    try {
+        // An old copy may still sit in this page from before a reload of the
+        // extension. Ask it to check whether it has been cut off, and retire
+        // if so, before deciding whether to inject (0.5.19, see content.js
+        // "Orphans").
+        const [r] = await chrome.scripting.executeScript({
+            target: { tabId, frameIds: [frameId] },
+            func: () => {
+                try { if (window.__MT_SWEEP) window.__MT_SWEEP(); } catch (_) {}
+                return !!window.__MT_LOADED;
+            }
+        });
+        loaded = !!(r && r.result);
+    } catch (_) {
+        // Cannot reach the page at all. Injecting a toast will fail for the
+        // same reason, and its own catch drops to the badge.
+        return toast(tabId, frameId, "MouseTools cannot run on this page.");
+    }
+
+    if (loaded) {
+        return toast(tabId, frameId,
+            "MouseTools was reloaded — refresh this page (F5) to use it here.");
+    }
+
+    try {
+        await chrome.scripting.executeScript({
+            target: { tabId, frameIds: [frameId] },
+            files: ["autoclicker/content.js"]   // path from the merged root (0.6.0)
+        });
+        await chrome.tabs.sendMessage(tabId, { type }, { frameId });
+    } catch (_) {
+        toast(tabId, frameId,
+            "MouseTools could not start here — refresh the page (F5) and try again.");
+    }
+}
+
+chrome.contextMenus.onClicked.addListener((info, tab) => {
+    if (!tab || !tab.id) return;
+    const type = info.menuItemId === "mt-place" ? "MT_PLACE" : "MT_PICK";
+    // Every frame runs its own content script (all_frames) with frame-local
+    // coordinates — iframe-embedded games are the headline use case. Route
+    // the message to the exact frame the user right-clicked in.
+    deliver(tab.id, info.frameId || 0, type);
+});
+
+// ── Hotkeys: start-all / stop-all on the active tab (v0.4) ──────────────────
+// Two commands, not a toggle: a toggle evaluated per frame could stop one
+// frame's clickers while starting another's. Start and stop are unambiguous
+// in every frame. No frameId → the message reaches all frames.
+// executeScript, NOT sendMessage (v0.5.9). An orphaned content script — one
+// left behind by an extension reload — keeps its setTimeout chain running, so
+// its clickers are still clicking, but its onMessage listener belongs to a
+// dead extension context and hears nothing. sendMessage therefore fails
+// exactly when the panic button matters most: things are wrong and something
+// is still clicking. executeScript runs in the same isolated world the orphan
+// lives in, so it reaches window.__MT and can stop it. The popup already
+// worked for this reason; the hotkey did not, and nobody had noticed because
+// both failure and success are silent.
+chrome.commands.onCommand.addListener(async (command, tab) => {
+    const op = command === "mt-start-all" ? "startAll"
+             : command === "mt-stop-all"  ? "stopAll" : null;
+    if (!op) return;
+    if (!tab || tab.id == null)
+        [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    if (!tab || tab.id == null) return;
+    try {
+        await chrome.scripting.executeScript({
+            target: { tabId: tab.id, allFrames: true },
+            args: [op],
+            func: (op) => {
+                const MT = window.__MT;
+                if (!MT) return false;
+                if (op === "stopAll") MT.stopAll();
+                else MT.startAll("started by hotkey");
+                return true;
+            }
+        });
+    } catch (_) { /* chrome:// and friends: nothing there to start or stop */ }
+});
+
+// ── Click-counter badge (v0.4) ──────────────────────────────────────────────
+// Frames report their ABSOLUTE click totals (throttled); the badge shows
+// the per-tab sum. Absolute totals mean service-worker amnesia self-heals:
+// after a SW restart the map refills from the next report of each frame.
+const tabCounts = new Map();    // tabId → Map(frameId → total clicks)
+
+function fmtBadge(n) {
+    if (!n) return "";
+    if (n < 10000) return String(n);
+    if (n < 1e6) return Math.round(n / 1000) + "k";
+    return (n / 1e6).toFixed(1).replace(/\.0$/, "") + "M";
+}
+
+// The content script's lifeline (0.5.19). Nothing is said on it; its only
+// job is to drop when this extension unloads, so orphaned copies in open
+// pages can tell they have been cut off.
+chrome.runtime.onConnect.addListener((port) => {
+    if (port.name !== "mt-life") return;
+});
+
+chrome.runtime.onMessage.addListener((msg, sender) => {
+    if (!msg || msg.type !== "MT_BADGE" || !sender.tab || sender.tab.id == null) return;
+    const tabId = sender.tab.id;
+    if (!tabCounts.has(tabId)) tabCounts.set(tabId, new Map());
+    tabCounts.get(tabId).set(sender.frameId || 0, msg.count | 0);
+    let sum = 0;
+    for (const v of tabCounts.get(tabId).values()) sum += v;
+    chrome.action.setBadgeText({ tabId, text: fmtBadge(sum) }).catch(() => {});
+});
+
+// Badge colors: Chrome honors these; Safari styles badges itself and may
+// leave these methods undefined — so optional-chain both (a bare call would
+// throw at service-worker eval and take the whole worker down). Cosmetic on
+// Chrome, no-op on Safari, crash-safe on both.
+chrome.action.setBadgeBackgroundColor?.({ color: "#ffd700" });
+chrome.action.setBadgeTextColor?.({ color: "#0f0f0f" });
+
+chrome.tabs.onUpdated.addListener((tabId, info) => {
+    if (info.status === "loading") {
+        tabCounts.delete(tabId);
+        chrome.action.setBadgeText({ tabId, text: "" }).catch(() => {});
+    }
+});
+chrome.tabs.onRemoved.addListener((tabId) => tabCounts.delete(tabId));
+
+// ── Sound (0.5.21) ──────────────────────────────────────────────────────────
+// Frames ask for their tab to be muted while their clickers run out of view
+// (or at all, with sound off). Which frames are asking is kept in session
+// storage, so a worker nap does not forget a muted tab. Chrome records WHO
+// muted a tab, and that record is the whole safety: only a tab muted by this
+// extension is ever unmuted by it. A tab the user muted stays muted.
+function mutedByUs(tab) {
+    const m = tab && tab.mutedInfo;
+    return !!(m && m.muted && m.reason === "extension" && m.extensionId === chrome.runtime.id);
+}
+async function applyMute(tabId) {
+    const key = "mute:" + tabId;
+    const frames = (await chrome.storage.session.get(key))[key] || [];
+    let tab; try { tab = await chrome.tabs.get(tabId); } catch (_) { return; }
+    if (frames.length && !tab.mutedInfo.muted) await chrome.tabs.update(tabId, { muted: true }).catch(() => {});
+    else if (!frames.length && mutedByUs(tab)) await chrome.tabs.update(tabId, { muted: false }).catch(() => {});
+}
+async function forgetMute(tabId) {
+    await chrome.storage.session.remove("mute:" + tabId).catch(() => {});
+}
+chrome.runtime.onMessage.addListener((msg, sender) => {
+    if (!msg || msg.type !== "MT_MUTE" || !sender.tab || sender.tab.id == null) return;
+    const tabId = sender.tab.id, frameId = sender.frameId || 0, key = "mute:" + tabId;
+    // One at a time: two frames reporting together would each read the old
+    // set and one of them would be lost.
+    muteQueue = muteQueue.then(async () => {
+        const frames = new Set((await chrome.storage.session.get(key))[key] || []);
+        msg.on ? frames.add(frameId) : frames.delete(frameId);
+        await chrome.storage.session.set({ [key]: [...frames] });
+        await applyMute(tabId);
+    }).catch(() => {});
+});
+let muteQueue = Promise.resolve();
+// A page that navigates away takes its clickers with it: release the tab.
+chrome.tabs.onUpdated.addListener((tabId, info) => {
+    if (info.status === "loading") forgetMute(tabId).then(() => applyMute(tabId));
+});
+chrome.tabs.onRemoved.addListener((tabId) => { forgetMute(tabId); });
+// A reload of the extension drops every page's copy mid-mute. Session
+// storage is cleared with it, so give back every tab still muted by us.
+(async () => {
+    const tabs = await chrome.tabs.query({ muted: true }).catch(() => []);
+    for (const tab of tabs) {
+        const key = "mute:" + tab.id;
+        const frames = (await chrome.storage.session.get(key))[key] || [];
+        if (!frames.length && mutedByUs(tab)) chrome.tabs.update(tab.id, { muted: false }).catch(() => {});
+    }
+})();

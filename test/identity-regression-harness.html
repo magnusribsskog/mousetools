@@ -1,0 +1,603 @@
+<!DOCTYPE html>
+<html>
+<!--
+  MouseTools AutoClicker — identity regression harness (F1, F4, drift property)
+
+  Run:
+    chrome - -headless=new - -no-sandbox - -window-size=1024,768 \
+      - -virtual-time-budget=10000 \
+      - -dump-dom file:///path/to/MouseTools/test/identity-regression-harness.html
+  (flags written with a space here because "double-dash" ends HTML comments)
+  Optional: ?seed=N&chains=N&steps=N for the property section.
+
+  WHY THIS EXISTS, 2026-09-17.
+
+  F1 (silent retarget) and F4 (cumulative drift) were both fixed in v0.5.2
+  (645a85a) and both were found in audit, not by a test that failed. The
+  existing harness covers the fix's side-effects (confirmation vs heal, the
+  unique-text promise) but has no case that was RED before 645a85a and GREEN
+  after it. These are those cases. Verified by running this file against
+  f12c7dd (the parent of 645a85a) in a throwaway worktree: see the essay
+  still-the-thing-i-meant.md §3 for the defects and §5 for the invariants.
+
+  Everything here is synchronous: MT.start() ticks once immediately when no
+  peer shares its interval, and MT.stop() ends the run. One start/stop is one
+  tick, and one tick is one resolve. No awaits, so no virtual-time quirks.
+
+  The oracle for "still the thing the user picked" is written HERE, not taken
+  from content.js (a guard graded by itself proves nothing, invariant 8). It is
+  the essay §2.2 scoring — token 2, unique text 3 / shared text 1, half the
+  classes 1, within 160px 1, threshold 2 — plus the link-path facet (2) that
+  v0.5.3 added to the fingerprint. It is deliberately at least as LENIENT as
+  the code's agreement() facet by facet, so a violation it reports is real.
+
+  PROBE lines are observations, not assertions: they record behaviour this
+  file found and did not want to gate on. They do not count toward the RESULT.
+-->
+<head><meta charset="utf-8"><title>MouseTools AutoClicker — identity regression harness</title>
+<style>
+  body { font-family: monospace; background: #111; color: #ccc; margin: 0; }
+  #arena { position: absolute; left: 0; top: 0; width: 800px; height: 540px; }
+  #arena a, #arena button { position: static; display: inline-block;
+      width: 90px; height: 28px; line-height: 28px; text-align: center;
+      background: #333; color: #eee; font-size: 12px; overflow: hidden; }
+  .cell { position: absolute; width: 90px; height: 28px; }
+  #result { white-space: pre-wrap; padding: 12px; position: absolute; top: 800px; }
+</style>
+</head>
+<body>
+<div id="arena"></div>
+<div id="result">RUNNING…</div>
+
+<script>
+// ── chrome.* stub: copied from test/harness.html ──
+window.chrome = {
+    storage: {
+        local: {
+            _data: {},
+            async get(keys) {
+                if (keys == null) return { ...this._data };
+                const out = {};
+                for (const k of [].concat(keys))
+                    if (this._data[k] !== undefined) out[k] = this._data[k];
+                return out;
+            },
+            async set(obj) { Object.assign(this._data, obj); },
+            async remove(key) { delete this._data[key]; }
+        }
+    },
+    runtime: { id: "harness",
+        onMessage: { addListener(fn) { this._fn = fn; } },
+        sendMessage(msg) { window.badgeMsgs.push(msg); return Promise.resolve(); }
+    }
+};
+window.badgeMsgs = [];
+
+// Every click on a fixture element is recorded by the element itself, so the
+// harness knows WHICH element was clicked, not merely that one was. Links
+// never navigate.
+window.clicks = [];
+document.addEventListener("click", (e) => {
+    const t = e.target && e.target.closest ? e.target : null;
+    if (!t) return;
+    if (t.closest("a")) e.preventDefault();
+    const who = t.closest("[data-who]");
+    if (who) window.clicks.push(who);
+}, true);
+</script>
+
+<script src="../mousetools/autoclicker/content.js"></script>
+
+<script>
+const lines = [];
+let pass = 0, fail = 0;
+window.addEventListener("error", (e) => {
+    document.getElementById("result").textContent =
+        `HARNESS ERROR: ${e.message} @ ${e.filename}:${e.lineno}\n\n` + lines.join("\n");
+});
+function assert(name, cond) {
+    lines.push(`${cond ? "PASS" : "FAIL"}  ${name}`);
+    cond ? pass++ : fail++;
+    document.getElementById("result").textContent = "IN PROGRESS…\n\n" + lines.join("\n");
+}
+const probe = (name) => lines.push(`PROBE ${name}`);
+const info  = (name) => lines.push(`INFO  ${name}`);
+
+const MT = window.__MT;
+const arena = document.getElementById("arena");
+const ORIGIN = "https://example.test";
+
+// ── helpers ──────────────────────────────────────────────────────────────
+function el(tag, { who, text, classes = [], attrs = {} } = {}) {
+    const n = document.createElement(tag);
+    if (who) n.dataset.who = who;
+    if (text != null) n.textContent = text;
+    for (const c of classes) n.classList.add(c);
+    for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, v);
+    return n;
+}
+function cell(id, x, y) {
+    const d = document.createElement("div");
+    d.id = id; d.className = "cell";
+    d.style.left = (x - 45) + "px"; d.style.top = (y - 14) + "px";
+    arena.appendChild(d);
+    return d;
+}
+function clicker(target) {
+    return MT.makeClicker({ mode: "element", fp: MT.fingerprint(target),
+        x: 20, y: 600, intervalMs: 1000, jitterMs: 0, stopAfterMin: 0 });
+}
+// One tick: start (which ticks synchronously), snapshot, stop.
+function tickOnce(c) {
+    const before = window.clicks.length;
+    const healsBefore = c.heals || 0;
+    MT.start(c);
+    const out = { clicked: window.clicks.slice(before), running: c.running,
+                  status: c.status, sad: c.sad, healed: (c.heals || 0) - healsBefore };
+    if (c.running) MT.stop(c, "harness");
+    return out;
+}
+function reset() {
+    for (const c of [...MT.clickers.values()]) MT.removeClicker(c);
+    arena.innerHTML = "";
+}
+
+// The independent oracle (see header).
+function tfp(n) {
+    const r = n.getBoundingClientRect();
+    let hpath = null;
+    const a = n.closest("a[href]");
+    if (a) try {
+        const u = new URL(a.href);
+        if (/^https?:$/.test(u.protocol)) hpath = u.origin + u.pathname.replace(/\/+$/, "");
+    } catch (_) {}
+    return { tag: n.tagName, token: n.id || n.getAttribute("data-testid") || null, hpath,
+             text: (n.textContent || "").trim().slice(0, 60),
+             classes: [...n.classList].slice(0, 6).sort(),
+             cx: r.left + r.width / 2 + scrollX, cy: r.top + r.height / 2 + scrollY };
+}
+function oracle(fp, n) {
+    if (!n || !n.isConnected || n.tagName !== fp.tag) return 0;
+    const now = tfp(n);
+    let pts = 0;
+    if (fp.token && now.token === fp.token) pts += 2;
+    if (fp.hpath && now.hpath === fp.hpath) pts += 2;
+    if (fp.text && now.text === fp.text) {
+        let k = 0;
+        for (const o of document.querySelectorAll(fp.tag))
+            if ((o.textContent || "").trim().slice(0, 60) === fp.text) k++;
+        pts += (k === 1) ? 3 : 1;
+    }
+    if (fp.classes.length) {
+        const hits = fp.classes.filter(c => now.classes.includes(c)).length;
+        if (hits >= Math.ceil(fp.classes.length / 2)) pts += 1;
+    }
+    if (Math.hypot(now.cx - fp.cx, now.cy - fp.cy) <= 160) pts += 1;
+    return pts;
+}
+const THRESHOLD = 2;
+
+// Deterministic PRNG, so a failing run can be replayed exactly.
+function mulberry32(a) {
+    return function () {
+        a |= 0; a = a + 0x6D2B79F5 | 0;
+        let t = Math.imul(a ^ a >>> 15, 1 | a);
+        t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+        return ((t ^ t >>> 14) >>> 0) / 4294967296;
+    };
+}
+
+try {
+    info(`content.js reports version ${MT && MT.version}`);
+    assert("setup: module loaded", !!MT && typeof MT.makeClicker === "function");
+    assert(`setup: viewport holds the fixture grid (${innerWidth}x${innerHeight})`,
+        innerWidth >= 780 && innerHeight >= 540);
+
+    // Exhibit 13 — visible "Continue" is not the whole control name. A
+    // changed explicit ARIA name vetoes both a fresh impostor and the same
+    // live node repainted for a different action. Canonical spelling is not
+    // a changed name (Exhibit 14).
+    {
+        reset();
+        const preview = el("button", { who: "preview", text: "Continue",
+            attrs: { "aria-label": "Preview invoice" } });
+        arena.append(preview);
+        const c = clicker(preview);
+        c.el = preview;                 // exercise the connected-node path
+        preview.setAttribute("aria-label", "Send invoice");
+        preview.dataset.who = "send";
+        const t = tickOnce(c);
+        assert("ARIA name drift on the live node: Send is not clicked", t.clicked.length === 0);
+    }
+    {
+        reset();
+        const preview = el("button", { who: "preview", text: "Continue",
+            attrs: { "aria-label": "Preview invoice" } });
+        arena.append(preview);
+        const c = clicker(preview);
+        const send = el("button", { who: "send", text: "Continue",
+            attrs: { "aria-label": "Send invoice" } });
+        preview.replaceWith(send);
+        const t = tickOnce(c);
+        assert("ARIA name drift after remount: Send is not clicked", t.clicked.length === 0);
+    }
+    {
+        reset();
+        const cafe = el("button", { who: "cafe", text: "Continue",
+            attrs: { "aria-label": "Café" } });
+        arena.append(cafe);
+        const c = clicker(cafe);
+        const same = el("button", { who: "cafe-new", text: "Continue",
+            attrs: { "aria-label": "Cafe\u0301" } });
+        cafe.replaceWith(same);
+        const t = tickOnce(c);
+        assert("ARIA name in NFC/NFD: the same Café is clicked",
+            t.clicked.length === 1 && t.clicked[0] === same);
+    }
+    {
+        reset();
+        const count = el("span", { text: "10 cookies" });
+        count.id = "changing-count";
+        document.body.append(count);
+        const cookie = el("button", { who: "cookie", attrs: {
+            id: "bigCookie", "aria-labelledby": "changing-count" } });
+        arena.append(cookie);
+        const c = clicker(cookie);
+        c.el = cookie;
+        count.textContent = "11 cookies";
+        const t = tickOnce(c);
+        assert("a referenced live count is not frozen as the button's identity",
+            t.clicked.length === 1 && t.clicked[0] === cookie);
+        count.remove();
+    }
+    {
+        reset();
+        const preview = el("button", { who: "preview", text: "Continue",
+            attrs: { "aria-label": "Preview invoice" } });
+        arena.append(preview);
+        const c = clicker(preview);
+        delete c.fp.ariaLabel;         // stored by a version before 0.5.24
+        c.el = preview;
+        const t = tickOnce(c);
+        assert("an old fingerprint cannot silently adopt a labelled control",
+            t.clicked.length === 0 && /re-pick/.test(t.status));
+    }
+    {
+        reset();
+        const preview = el("button", { who: "preview", text: "Continue",
+            attrs: { "aria-label": "Preview invoice" } });
+        arena.append(preview);
+        const c = clicker(preview);
+        delete c.fp.ariaLabel;         // as restored after a page reload
+        c.el = null;
+        const t = tickOnce(c);
+        assert("an old restored clicker explains that a labelled button needs re-picking",
+            t.clicked.length === 0 && /fresh pick/.test(t.status));
+    }
+
+    // ════════════════════════════════════════════════════════════════════
+    // F1 — the silent retarget. A different button in the same DOM slot:
+    // same tag, same CSS path, same place on screen.
+    // ════════════════════════════════════════════════════════════════════
+    function row(buttons) {
+        const r = document.createElement("div");
+        r.id = "f1-row";
+        r.style.cssText = "position:absolute;left:60px;top:40px";
+        for (const b of buttons) r.appendChild(b);
+        arena.appendChild(r);
+        return r;
+    }
+
+    // F1-a — the ROADMAP repro, verbatim: delete the anchored button, insert
+    // a different button at the same child index of the same parent.
+    {
+        reset();
+        const save = el("button", { who: "save", text: "Save", classes: ["save"] });
+        const r = row([el("button", { who: "cancel", text: "Cancel", classes: ["cancel"] }),
+                       save,
+                       el("button", { who: "help", text: "Help", classes: ["help"] })]);
+        const c = clicker(save);
+        const t0 = tickOnce(c);
+        assert("F1-a sanity: the clicker clicks the button it was given",
+            t0.clicked.length === 1 && t0.clicked[0] === save);
+        const cssBefore = c.fp.css;
+        const imp = el("button", { who: "impostor", text: "Delete account", classes: ["danger"] });
+        r.replaceChild(imp, save);
+        assert("F1-a setup: the impostor answers to the stored CSS path",
+            document.querySelector(cssBefore) === imp);
+        const t1 = tickOnce(c);
+        assert("F1-a: the impostor in the slot is NOT clicked",
+            !t1.clicked.includes(imp));
+        assert("F1-a: nothing is clicked (no rebinding on 1 placement point)",
+            t1.clicked.length === 0);
+        assert(`F1-a: the refusal is said, not silent ("${t1.status}")`,
+            /could not be re-proven/.test(t1.status));
+        assert("F1-a: no heal is counted for it", t1.healed === 0);
+    }
+
+    // F1-b — the true element still exists elsewhere (re-rendered, moved),
+    // and an impostor holds the old slot. The fast path used to stop at the
+    // slot; the scorer finds the real one.
+    {
+        reset();
+        const save = el("button", { who: "save", text: "Save", classes: ["save"] });
+        const r = row([el("button", { who: "cancel", text: "Cancel", classes: ["cancel"] }),
+                       save,
+                       el("button", { who: "help", text: "Help", classes: ["help"] })]);
+        const c = clicker(save);
+        tickOnce(c);
+        const imp = el("button", { who: "impostor", text: "Delete account", classes: ["danger"] });
+        r.replaceChild(imp, save);
+        const moved = el("button", { who: "save2", text: "Save", classes: ["save"] });
+        cell("f1-elsewhere", 480, 460).appendChild(moved);
+        const t1 = tickOnce(c);
+        assert("F1-b: the impostor in the old slot is NOT clicked", !t1.clicked.includes(imp));
+        assert("F1-b: the moved original IS clicked",
+            t1.clicked.length === 1 && t1.clicked[0] === moved);
+        assert(`F1-b: and it is announced as a heal ("${t1.status}")`,
+            t1.healed === 1 && /re-anchored target/.test(t1.status));
+    }
+
+    // F1-c — a declared token that disagrees. The slot's new occupant says
+    // the same word, but its author named it something else. Current
+    // behaviour: the token forfeits the fast path, and text + position
+    // re-prove it — as an announced heal, never a silent one.
+    {
+        reset();
+        const save = el("button", { who: "save", text: "Save", attrs: { "data-testid": "save-draft" } });
+        const r = row([el("button", { who: "cancel", text: "Cancel", attrs: { "data-testid": "cancel" } }),
+                       save]);
+        const c = clicker(save);
+        tickOnce(c);
+        const imp = el("button", { who: "impostor", text: "Save", attrs: { "data-testid": "save-and-publish" } });
+        r.replaceChild(imp, save);
+        const t1 = tickOnce(c);
+        assert("F1-c: a token-mismatched occupant is not taken silently",
+            !(t1.clicked.includes(imp) && t1.healed === 0));
+        assert(`F1-c: current behaviour — accepted as an ANNOUNCED heal ("${t1.status}")`,
+            t1.clicked.includes(imp) && t1.healed === 1 && /re-anchored target/.test(t1.status));
+    }
+
+    // PROBE F1-d — the impostor wears the same class as the original, and
+    // that class set is worn by few enough elements to count (≤ CLASS_CROWD).
+    // Classes (1) + same place (1) = 2, and because the winner IS the
+    // resolved element, v0.5.4's rule "a heal must rest on an identifying
+    // facet" does not apply: it is a confirmation.
+    // d1: a sibling nearby wears the class too. d2: only the slot's occupant
+    // does (the sibling is styled differently).
+    for (const [tag, sibCls] of [["d1", "btn"], ["d2", "link-btn"]]) {
+        reset();
+        const save = el("button", { who: "save", text: "Save", classes: ["btn"] });
+        const r = row([el("button", { who: "cancel", text: "Cancel", classes: [sibCls] }), save]);
+        const c = clicker(save);
+        tickOnce(c);
+        const imp = el("button", { who: "impostor", text: "Delete account", classes: ["btn"] });
+        r.replaceChild(imp, save);
+        const t1 = tickOnce(c);
+        probe(`F1-${tag} same-class impostor in the slot, sibling .${sibCls}: ` +
+              `clicked=${t1.clicked.includes(imp)} heals+${t1.healed} status="${t1.status}"`);
+    }
+
+    // PROBE F1-e — the page REUSES the node (a framework patching text in
+    // place). resolveTarget() re-finds only when c.el is disconnected, so a
+    // connected element is never re-proven.
+    {
+        reset();
+        const save = el("button", { who: "save", text: "Save", classes: ["save"] });
+        row([el("button", { who: "cancel", text: "Cancel", classes: ["cancel"] }), save]);
+        const c = clicker(save);
+        tickOnce(c);
+        save.textContent = "Delete account";
+        save.className = "danger";
+        const t1 = tickOnce(c);
+        probe(`F1-e same node, new text and class: clicked=${t1.clicked.includes(save)} ` +
+              `heals+${t1.healed} status="${t1.status}"`);
+    }
+
+    // ════════════════════════════════════════════════════════════════════
+    // F4 — cumulative drift. Four re-renders, each changing ONE facet, each
+    // clearing threshold against the step before it. By the end the element
+    // shares nothing with what was picked.
+    // ════════════════════════════════════════════════════════════════════
+    {
+        reset();
+        const chain = [
+            { x: 80,  y: 60,  href: "/inbox",    text: "Archive", cls: "mail-act" },  // s0: picked
+            { x: 480, y: 260, href: "/inbox",    text: "Archive", cls: "mail-act" },  // s1: moved
+            { x: 480, y: 260, href: "/inbox",    text: "Archive", cls: "bulk-act" },  // s2: restyled
+            { x: 480, y: 260, href: "/settings", text: "Archive", cls: "bulk-act" },  // s3: relinked
+            { x: 480, y: 260, href: "/settings", text: "Delete",  cls: "bulk-act" },  // s4: relabelled
+        ];
+        const nodes = [];
+        const build = (s, i) => {
+            const n = el("a", { who: "s" + i, text: s.text, classes: [s.cls],
+                                attrs: { href: ORIGIN + s.href } });
+            cell("f4-slot-" + i, s.x, s.y).appendChild(n);
+            nodes[i] = n;
+            return n;
+        };
+        const s0 = build(chain[0], 0);
+        const fpUser = tfp(s0);
+        const c = clicker(s0);
+        const fp0Snapshot = JSON.stringify(c.fp0);
+        const t0 = tickOnce(c);
+        assert("F4 sanity: clicks the picked element", t0.clicked[0] === s0);
+
+        let prev = fpUser, last = t0;
+        const results = [];
+        for (let i = 1; i < chain.length; i++) {
+            document.getElementById("f4-slot-" + (i - 1)).remove();
+            const n = build(chain[i], i);
+            const stepScore = oracle(prev, n);
+            assert(`F4 chain step ${i} is individually valid (${stepScore} vs previous ≥ ${THRESHOLD})`,
+                stepScore >= THRESHOLD);
+            results[i] = { t: tickOnce(c), n, vsUser: oracle(fpUser, n) };
+            prev = tfp(n);
+        }
+        assert(`F4 chain: the end state is unrelated to what was picked ` +
+               `(${results[4].vsUser} vs original < ${THRESHOLD})`, results[4].vsUser < THRESHOLD);
+        for (let i = 1; i <= 3; i++)
+            assert(`F4 step ${i}: still the same thing, followed and announced ` +
+                   `(${results[i].vsUser} vs original; "${results[i].t.status}")`,
+                results[i].t.clicked[0] === results[i].n && results[i].t.healed === 1);
+        assert(`F4 step 3: the debt is shown before the floor ("${results[3].t.status}")`,
+            /trust \d\/\d/.test(results[3].t.status));
+        const t4 = results[4].t;
+        assert("F4 step 4: the unrelated end-of-chain element is NOT clicked",
+            t4.clicked.length === 0);
+        assert(`F4 step 4: the clicker stops itself on identity debt ("${t4.status}")`,
+            !t4.running && t4.sad && /identity exhausted/.test(t4.status));
+        assert("F4: the baseline fp0 was never rewritten by the heals",
+            JSON.stringify(c.fp0) === fp0Snapshot);
+    }
+
+    // ════════════════════════════════════════════════════════════════════
+    // PROPERTY (essay §3): for any chain of surface mutations, each within
+    // threshold of the last, the healer either refuses at some step or ends
+    // on an element that still clears threshold against the fingerprint the
+    // user took. Checked at EVERY click, which is the property applied to
+    // every prefix of every chain.
+    // ════════════════════════════════════════════════════════════════════
+    {
+        const q = new URLSearchParams(location.search);
+        const SEED = Number(q.get("seed") || 20260917);
+        const CHAINS = Number(q.get("chains") || 300);
+        const STEPS = Number(q.get("steps") || 8);
+        const rnd = mulberry32(SEED);
+        const pick = (arr) => arr[Math.floor(rnd() * arr.length)];
+        const TEXTS = ["Save", "Send", "Share", "Retry", "Next", "Open", "Apply", "Reply"];
+        const CLASSES = ["k0", "k1", "k2", "k3", "k4", "k5"];
+        const HREFS = [null, "/a", "/b", "/c", "/d"];
+        const CELLS = [];
+        for (const y of [60, 260, 460]) for (const x of [80, 280, 480, 680]) CELLS.push({ x, y });
+        const randClasses = () => {
+            const a = pick(CLASSES), b = pick(CLASSES);
+            return rnd() < 0.5 || a === b ? [a] : [a, b];
+        };
+        const node = (st, who) => el("a", { who, text: st.text, classes: st.classes,
+            attrs: st.href ? { href: ORIGIN + st.href } : {} });
+
+        const t0 = performance.now();
+        const tally = { debt: 0, unproven: 0, lost: 0, jumped: 0, completed: 0, genStuck: 0 };
+        let violations = 0, firstViolation = null, driftChains = 0, healedSteps = 0, clickedSteps = 0;
+        let vF4 = 0, vF1 = 0, localMisses = 0, firstF4 = null;
+
+        for (let ch = 0; ch < CHAINS; ch++) {
+            reset();
+            const cells = CELLS.slice().sort(() => rnd() - 0.5);
+            // Three bystanders drawn from the same pools, on their own cells.
+            for (let d = 0; d < 3; d++) {
+                const st = { text: pick(TEXTS), classes: randClasses(), href: pick(HREFS) };
+                cell(`p${ch}-d${d}`, cells[d].x, cells[d].y).appendChild(node(st, "bystander"));
+            }
+            const free = cells.slice(3);
+            let st = { text: pick(TEXTS), classes: randClasses(), href: pick(HREFS), cell: pick(free) };
+            let cur = node(st, "lineage");
+            cell(`p${ch}-s0`, st.cell.x, st.cell.y).appendChild(cur);
+            const fpUser = tfp(cur);
+            // The local-acceptance premise is about the element the healer ACTED
+            // ON at the previous step, not the lineage element we generated. A
+            // click on a bystander can fail A(e_i, F_i-1), and is then a
+            // single-step misidentification (F1), not cumulative drift (F4).
+            // Held as a fingerprint, not an element: the element may leave the DOM.
+            let fpAccepted = fpUser;
+            const c = clicker(cur);
+            let t = tickOnce(c);
+            if (!t.clicked.includes(cur)) { tally.lost++; continue; }   // not picked cleanly
+
+            let drifted = false, ended = false;
+            for (let s = 1; s <= STEPS && !ended; s++) {
+                const prevFp = tfp(cur);
+                const oldCell = document.getElementById(`p${ch}-s${s - 1}`);
+                oldCell.remove();
+                let placed = null;
+                for (let tries = 0; tries < 40 && !placed; tries++) {
+                    const nx = { ...st };
+                    const facets = ["text", "classes", "href", "cell"].sort(() => rnd() - 0.5)
+                                   .slice(0, rnd() < 0.6 ? 1 : 2);
+                    for (const f of facets) {
+                        if (f === "text") nx.text = pick(TEXTS.filter(v => v !== st.text));
+                        if (f === "classes") nx.classes = randClasses();
+                        if (f === "href") nx.href = pick(HREFS.filter(v => v !== st.href));
+                        if (f === "cell") nx.cell = pick(free.filter(v => v !== st.cell));
+                    }
+                    const n = node(nx, "lineage");
+                    const box = cell(`p${ch}-s${s}`, nx.cell.x, nx.cell.y);
+                    box.appendChild(n);
+                    if (oracle(prevFp, n) >= THRESHOLD) { placed = n; st = nx; }
+                    else box.remove();
+                }
+                if (!placed) { tally.genStuck++; ended = true; break; }
+                cur = placed;
+                if (oracle(fpUser, cur) < THRESHOLD) drifted = true;
+
+                t = tickOnce(c);
+                if (t.clicked.length === 0) {
+                    ended = true;
+                    if (/identity exhausted/.test(t.status)) tally.debt++;
+                    else if (/re-proven/.test(t.status)) tally.unproven++;
+                    else tally.lost++;
+                    break;
+                }
+                clickedSteps++;
+                if (t.healed) healedSteps++;
+                const hit = t.clicked[0];
+                const score = oracle(fpUser, hit);
+                const localScore = oracle(fpAccepted, hit);
+                const localOK = localScore >= THRESHOLD;
+                if (!localOK) localMisses++;
+                if (score < THRESHOLD) {
+                    violations++;
+                    if (localOK) vF4++; else vF1++;
+                    if (localOK && !firstF4) firstF4 =
+                        `chain ${ch} step ${s}: clicked ${hit.dataset.who} ` +
+                        `"${hit.textContent}" .${[...hit.classList].join(".")} ` +
+                        `href=${hit.getAttribute("href")} scoring ${localScore} against the ` +
+                        `PREVIOUS acceptance and ${score} against the original ` +
+                        `"${fpUser.text}" .${fpUser.classes.join(".")} href=${fpUser.hpath}`;
+                    if (!firstViolation) firstViolation =
+                        `chain ${ch} step ${s}: ` +
+                        (localOK ? "F4 (locally valid, cumulatively invalid)"
+                                 : "F1 (click not locally acceptable)") +
+                        `: clicked ${hit.dataset.who} "${hit.textContent}" ` +
+                        `scoring ${localScore} against the previous acceptance, ` +
+                        `${score} against the original`;
+                    ended = true; break;
+                }
+                fpAccepted = tfp(hit);
+                if (hit !== cur) { tally.jumped++; ended = true; break; }
+                if (s === STEPS) tally.completed++;
+            }
+            if (drifted) driftChains++;
+        }
+        reset();
+        const ms = Math.round(performance.now() - t0);
+        info(`property: seed=${SEED} chains=${CHAINS} steps≤${STEPS} in ${ms}ms`);
+        info(`property: chain ends — ${JSON.stringify(tally)}`);
+        info(`property: ${clickedSteps} clicked steps, ${healedSteps} of them heals; ` +
+             `${driftChains} chains whose lineage left threshold against the original`);
+        assert(`property is not vacuous: heals happened (${healedSteps}) and ` +
+               `${driftChains} chains drifted out of threshold`,
+            healedSteps > CHAINS / 2 && driftChains > CHAINS / 10);
+        info(`property: violations split — F4 (locally valid, cumulatively invalid) ${vF4}, ` +
+             `F1 (click not locally acceptable) ${vF1}; ${localMisses} clicked steps ` +
+             `failed local acceptance in total`);
+        if (firstF4) info(`property: first F4 — ${firstF4}`);
+        assert(`PROPERTY (seed ${SEED}): no click ever lands on an element below threshold ` +
+               `against the original fingerprint (${violations} violations` +
+               (firstViolation ? `; first: ${firstViolation}` : "") + `)`,
+            violations === 0);
+        assert(`PROPERTY-F4 (seed ${SEED}): no click that WAS locally acceptable against the ` +
+               `previous acceptance lands below threshold against the original ` +
+               `(${vF4} F4 violations)`,
+            vF4 === 0);
+    }
+} catch (e) {
+    lines.push(`HARNESS EXCEPTION: ${e && e.stack || e}`);
+    fail++;
+}
+document.getElementById("result").textContent =
+    `RESULT: ${pass} passed, ${fail} failed\n\n` + lines.join("\n");
+</script>
+</body>
+</html>

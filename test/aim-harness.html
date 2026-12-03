@@ -1,0 +1,212 @@
+<!DOCTYPE html>
+<html>
+<!--
+  MouseTools — aim harness (2026-09-24, v0.5.16)
+
+  Run:
+    chrome - -headless=new - -no-sandbox - -window-size=1400,1000 \
+      - -virtual-time-budget=5000 \
+      - -dump-dom file:///path/to/MouseTools/test/aim-harness.html
+
+  WHY THIS EXISTS. "Place Clicker-Icon" used to pin a page coordinate, and a
+  resize moved the game out from under it (Magnus, Cookie Clicker). Now a
+  dropped pin is AIMED: on a control it binds to the control, on a surface it
+  pins to the surface, on the bare page it stays a coordinate. This drives the
+  real placement message and real ticks, and checks where clicks land after
+  the page has moved.
+-->
+<head><meta charset="utf-8"><title>aim harness</title>
+<script>
+  window.__saved = null;
+  window.chrome = { runtime: { id: "harness", onMessage: { addListener() {} }, sendMessage() { return Promise.resolve(); },
+                               getURL: p => p },
+                    storage: { local: { get() { return Promise.resolve({}); },
+                                        set(o) { window.__saved = o; return Promise.resolve(); },
+                                        remove() { return Promise.resolve(); } },
+                               onChanged: { addListener() {} } } };
+</script>
+<script src="../mousetools/autoclicker/content.js"></script>
+<style>
+  body { margin: 0; }
+  #arena { position: relative; }
+  .abs { position: absolute; }
+  .product { cursor: pointer; width: 240px; height: 60px; background: #eee; }
+  .product .title { font-size: 20px; }
+</style>
+</head>
+<body>
+<div id="arena"></div>
+<div id="result" style="position:absolute; top: 2000px">RUNNING…</div>
+<script>
+(async () => {
+let pass = 0, fail = 0; const out = [];
+function assert(name, cond, detail) { cond ? pass++ : fail++; out.push(`${cond ? "PASS" : "FAIL"}  ${name}${cond || !detail ? "" : "  — " + detail}`); }
+function section(s) { out.push("", "── " + s); }
+const MT = window.__MT;
+const arena = document.getElementById("arena");
+const clicks = [];
+document.addEventListener("click", e => clicks.push({ t: e.target, x: e.clientX, y: e.clientY }), true);
+const frame = () => new Promise(r => requestAnimationFrame(() => r()));
+
+function place(x, y) {
+    MT._setCtx(x, y);
+    MT.handleMessage({ type: "MT_PLACE" }, null, () => {});
+    return [...MT.clickers.values()].pop();
+}
+function tick(c) {
+    const before = clicks.length;
+    MT.start(c);
+    const hit = clicks.slice(before).pop() || null;
+    c.seen = c.status;          // before our own stop() overwrites it
+    if (c.running) MT.stop(c, "harness");
+    return hit;
+}
+const near = (a, b, tol = 1.5) => Math.abs(a - b) <= tol;
+const clear = () => { MT.removeAll(); arena.innerHTML = ""; };
+
+section("A. What a drop binds to");
+{
+    arena.innerHTML = `<button id="buy" class="abs" style="left:100px;top:100px;width:120px;height:40px">Buy</button>`;
+    const c = place(130, 115);
+    assert("a drop on a button binds to the button", c.mode === "element" && c.fp && c.fp.id === "buy", c.mode);
+    const b = document.getElementById("buy");
+    b.style.left = "500px"; b.style.top = "300px";
+    const h = tick(c);
+    assert("the button moves: the click follows it", h && h.t === b, h && h.t.id);
+    assert("and so does the icon, by the same offset",
+           near(parseFloat(c.widget.style.left), 530) && near(parseFloat(c.widget.style.top), 315),
+           `${c.widget.style.left}, ${c.widget.style.top}`);
+    clear();
+}
+{
+    arena.innerHTML = `<div id="product3" class="product abs" style="left:100px;top:100px">
+        <div class="content"><div class="title">Grandma</div><span class="price">1,234</span></div></div>`;
+    const t = arena.querySelector(".title").getBoundingClientRect();
+    const c = place(t.left + 5, t.top + 5);
+    assert("a drop on text inside an idle-game row binds to the row that set cursor:pointer",
+           c.mode === "element" && c.fp.id === "product3", `${c.mode} ${c.fp && c.fp.id}`);
+    clear();
+}
+{
+    arena.innerHTML = `<canvas id="game" class="abs" width="200" height="100" style="left:100px;top:100px;width:200px;height:100px"></canvas>`;
+    const c = place(150, 175);
+    assert("a drop on a canvas is a point, pinned to the canvas",
+           c.mode === "point" && c.pin && c.pin.id === "game", `${c.mode} ${JSON.stringify(c.pin && c.pin.id)}`);
+    assert("as a fraction of it: 25% across, 75% down",
+           near(c.rel.fx, 0.25, 0.01) && near(c.rel.fy, 0.75, 0.01), JSON.stringify(c.rel));
+    assert("and the panel says so in words",
+           /25% across, 75% down the canvas #game/.test(MT._describeSurface(c)), MT._describeSurface(c));
+    const cv = document.getElementById("game");
+    cv.style.left = "400px"; cv.style.top = "200px"; cv.style.width = "400px"; cv.style.height = "200px";
+    const h = tick(c);
+    assert("THE REPORTED BUG: the canvas is rescaled and moved; the click lands on the same spot of it",
+           h && h.t === cv && near(h.x, 500) && near(h.y, 350), h && `${h.t.id} at ${h.x},${h.y}`);
+    cv.style.left = "100px"; cv.style.top = "100px";
+    window.dispatchEvent(new Event("resize")); await frame();
+    assert("a window resize moves the icon without waiting for a tick",
+           near(parseFloat(c.widget.style.left), 200) && near(parseFloat(c.widget.style.top), 250),
+           `${c.widget.style.left}, ${c.widget.style.top}`);
+    cv.remove();
+    const g = tick(c);
+    assert("the canvas is removed: no click, and it says why",
+           g === null && /the canvas this pin is on is gone/.test(c.seen), c.seen);
+    clear();
+}
+{
+    arena.innerHTML = `<div id="board" class="abs" style="left:100px;top:100px;width:300px;height:200px"><p>Some board</p></div>`;
+    const c = place(130, 250);
+    assert("a drop on a plain box pins to it, in pixels from its corner",
+           c.mode === "point" && c.rel && near(c.rel.dx, 30) && near(c.rel.dy, 150), JSON.stringify(c.rel));
+    document.getElementById("board").style.width = "600px";
+    document.getElementById("board").style.left = "300px";
+    const h = tick(c);
+    assert("the box widens and moves: the spot keeps its offset from the corner, not a fraction",
+           h && near(h.x, 330) && near(h.y, 250), h && `${h.x},${h.y}`);
+    clear();
+}
+{
+    const c = place(900, 800);
+    assert("a drop on the bare page is the plain coordinate it always was",
+           c.mode === "point" && !c.pin && !c.rel, JSON.stringify({ pin: c.pin, rel: c.rel }));
+    clear();
+}
+
+section("B. Never silently — the switch");
+{
+    arena.innerHTML = `<div id="shelf" class="abs" style="left:80px;top:80px;width:300px;height:120px">
+        <button id="buy" class="abs" style="left:20px;top:20px;width:120px;height:40px">Buy</button></div>`;
+    const c = place(130, 115);
+    assert("placed on the button: element", c.mode === "element");
+    MT._switchAim(c);
+    assert("switched: now the spot, pinned to the shelf around the button",
+           c.mode === "point" && c.pin && c.pin.id === "shelf" && c.preferSpot, `${c.mode} ${c.pin && c.pin.id}`);
+    const b = document.getElementById("buy");
+    b.textContent = "Sell";
+    const h = tick(c);
+    assert("as a spot it clicks whatever is there now", h && h.t === b);
+    MT._switchAim(c);
+    assert("switched back: bound to the button again", c.mode === "element" && c.fp.text === "Sell" && !c.preferSpot);
+    clear();
+}
+{
+    arena.innerHTML = `<button id="a" class="abs" style="left:100px;top:100px;width:100px;height:40px">A</button>
+                       <button id="b" class="abs" style="left:400px;top:100px;width:100px;height:40px">B</button>`;
+    const c = place(120, 115);
+    c.x = 420; c.y = 115;
+    MT._reaimAfterDrag(c);
+    assert("dragging a placed pin onto another button re-aims it there",
+           c.mode === "element" && c.fp.id === "b", c.fp && c.fp.id);
+    clear();
+}
+
+section("C. What must not change");
+{
+    arena.innerHTML = `<button id="z" class="abs" style="left:100px;top:100px;width:100px;height:40px">Z</button>`;
+    const c = MT.makeClicker({ mode: "point", x: 120, y: 115, intervalMs: 1000, jitterMs: 0, stopAfterMin: 0 });
+    document.getElementById("z").style.left = "600px";
+    const h = tick(c);
+    assert("an old stored point clicker (no pin) still clicks its coordinate, as before",
+           h && near(h.x, 120) && h.t !== document.getElementById("z"), h && h.t.id);
+    clear();
+}
+{
+    arena.innerHTML = `<canvas id="g2" class="abs" width="100" height="100" style="left:100px;top:100px;width:100px;height:100px"></canvas>`;
+    const c = place(150, 150);
+    MT.save(); await new Promise(r => setTimeout(r, 1200));
+    const rec = window.__saved && Object.values(window.__saved)[0] && Object.values(window.__saved)[0].find(r => r.id === c.id);
+    assert("pin, offset and placement persist", rec && rec.pin && rec.rel && rec.placed === true,
+           JSON.stringify(rec && { pin: !!rec.pin, rel: rec.rel, placed: rec.placed }));
+    clear();
+}
+section("D. The trust ring pictures drift, not a short fingerprint");
+{
+    // Magnus, 2026-09-24: the first clicker "looks like a sun someone took a
+    // bite out of", on hover. The big cookie has an id and a seat and nothing
+    // else, so it scored 3 of 5 against ITSELF and wore a 60% ring after any
+    // reload.
+    arena.innerHTML = `<div id="bigCookie" class="abs" style="left:100px;top:100px;width:120px;height:120px;cursor:pointer"></div>`;
+    const c = place(160, 160);
+    c.el = null; tick(c);                              // re-resolved, as after a reload
+    assert("THE REPORTED BUG: a textless cookie, re-found as itself, wears no ring",
+           !c.iconEl.classList.contains("debt"), `ring ${c.ring}, trust ${c.trust}`);
+    document.getElementById("bigCookie").style.left = "600px";
+    c.el = null; tick(c);
+    assert("moved far by a resize, it is still itself: no ring",
+           !c.iconEl.classList.contains("debt"), `ring ${c.ring}`);
+    clear();
+}
+{
+    arena.innerHTML = `<button class="abs k" style="left:100px;top:100px;width:100px;height:40px">Save</button>`;
+    const c = place(120, 115);
+    tick(c);
+    arena.innerHTML = `<button class="abs other" style="left:100px;top:100px;width:100px;height:40px">Save</button>`;
+    tick(c);
+    assert("a real drift still shows: healed onto a restyled successor, the ring drains",
+           c.iconEl.classList.contains("debt") && c.ring < 1, `ring ${c.ring}, heals ${c.heals}`);
+    clear();
+}
+document.getElementById("result").textContent =
+  (fail === 0 ? `ALL PASS (${pass})` : `${pass} passed, ${fail} FAILED`) + "\n" + out.join("\n");
+})().catch(e => { document.getElementById("result").textContent = "FAIL  harness crashed: " + e.stack; });
+</script>
+</body></html>

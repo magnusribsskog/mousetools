@@ -1,0 +1,88 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>AutoClicker F7 — reachability / occlusion harness</title>
+<style>
+  body { font: 14px/1.5 system-ui, sans-serif; margin: 2rem; max-width: 60rem; }
+  .case { border: 1px solid #ccc; padding: 1rem; margin: 1rem 0; position: relative; }
+  .target { padding: .6rem 1rem; background: #2b6; color: #fff; border: 0; }
+  .shade { position: absolute; inset: 0; background: rgba(0,0,0,.35); }
+  .invisible-shade { position: absolute; inset: 0; background: transparent; }
+  .noevents { pointer-events: none; }
+  pre { background: #f5f5f5; padding: .5rem; }
+  .pass { color: #171; font-weight: 600; } .fail { color: #a11; font-weight: 600; }
+</style>
+
+<h1>F7 — reachability</h1>
+<p>Element mode dispatches straight at the stored element; point mode hit-tests.
+This harness exercises the <code>occluder()</code> predicate in isolation, so it
+can be checked without loading the extension.</p>
+
+<div class="case" id="c1"><button class="target">plain, reachable</button></div>
+<div class="case" id="c2"><button class="target">under a visible shade</button><div class="shade"></div></div>
+<div class="case" id="c3"><button class="target">under an INVISIBLE shade</button><div class="invisible-shade"></div></div>
+<div class="case" id="c4"><button class="target">shade with pointer-events:none</button><div class="shade noevents"></div></div>
+<div class="case" id="c5"><button class="target noevents">target itself has pointer-events:none</button></div>
+<div class="case" id="c6"><div id="hostbox"></div></div>
+
+<pre id="out">running…</pre>
+
+<script>
+// ── the predicate under test, copied verbatim from mousetools/autoclicker/content.js ──
+// (kept as a copy on purpose: the harness must fail if the two drift apart,
+//  and a shared file would hide that.)
+const host = document.createElement("div");   // stands in for the extension host
+function deepElementFromPoint(x, y) {
+    let el = document.elementFromPoint(x, y);
+    while (el && el.shadowRoot) {
+        const inner = el.shadowRoot.elementFromPoint(x, y);
+        if (!inner || inner === el) break;
+        el = inner;
+    }
+    return el;
+}
+function composedContains(anc, node) {
+    for (let n = node; n; n = n.parentNode || n.host) if (n === anc) return true;
+    return false;
+}
+function occluder(el, cx, cy) {
+    if (cx < 0 || cy < 0 || cx > window.innerWidth || cy > window.innerHeight) return null;
+    host.style.display = "none";
+    const hit = deepElementFromPoint(cx, cy);
+    host.style.display = "";
+    if (!hit || hit === el || composedContains(el, hit)) return null;
+    return hit;
+}
+
+// shadow-DOM case: a host whose button lives in an open shadow root
+const hb = document.getElementById("hostbox");
+const sr = hb.attachShadow({ mode: "open" });
+sr.innerHTML = '<button style="padding:.6rem 1rem">inside an open shadow root</button>';
+
+const lines = [];
+function check(name, el, expectCovered) {
+    const r = el.getBoundingClientRect();
+    const cov = occluder(el, r.left + r.width/2, r.top + r.height/2);
+    const got = !!cov;
+    const ok = got === expectCovered;
+    lines.push(`${ok ? "PASS" : "FAIL"}  ${name}\n        expected covered=${expectCovered}, got ${got}${cov ? " (" + cov.tagName.toLowerCase() + ")" : ""}`);
+    return ok;
+}
+
+const q = id => document.querySelector(`#${id} .target`);
+let all = true;
+all &= check("reachable button is not covered",            q("c1"), false);
+all &= check("visible shade covers",                       q("c2"), true);
+all &= check("INVISIBLE shade covers (the real-world case)", q("c3"), true);
+all &= check("shade with pointer-events:none does NOT cover", q("c4"), false);
+all &= check("target with pointer-events:none is covered",  q("c5"), true);
+all &= check("shadow-root content does not occlude its host", hb,    false);
+
+// off-viewport must NOT be reported as occlusion — it has its own handling
+const far = document.createElement("button");
+far.style.cssText = "position:absolute; top:-9999px";
+document.body.appendChild(far);
+all &= check("off-viewport is not occlusion",              far,      false);
+
+document.getElementById("out").textContent = lines.join("\n") + "\n\n" + (all ? "ALL PASS" : "FAILURES ABOVE");
+document.getElementById("out").className = all ? "pass" : "fail";
+</script>
