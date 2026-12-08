@@ -29,6 +29,7 @@
     border-radius: 4px; padding: 6px; font: inherit;
   }
   .hint { color: #666; font-size: 11px; line-height: 1.6; margin-top: 6px; }
+  .hint code { color: #aaa; background: #1a1a1a; padding: 0 3px; border-radius: 2px; }
   #preview {
     background: #fff; border-radius: 6px; aspect-ratio: 1; display: flex;
     align-items: center; justify-content: center; overflow: hidden;
@@ -60,6 +61,12 @@
     <section>
       <label for="text">WHAT THE CODE SAYS</label>
       <textarea id="text" spellcheck="false" placeholder="A link, a phone number, any text…"></textarea>
+      <p class="hint" id="kinds">Any text works, not only links. A phone shows plain text as it is,
+        and acts on a few forms:
+        <code>https://…</code> opens a page ·
+        <code>tel:+4712345678</code> offers to call ·
+        <code>mailto:you@example.com</code> starts an email ·
+        <code>WIFI:T:WPA;S:network;P:password;;</code> joins a Wi-Fi network.</p>
       <div class="row">
         <div>
           <label for="level">DAMAGE IT CAN SURVIVE</label>
