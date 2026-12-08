@@ -123,6 +123,7 @@ try {
   ok("locked: the page's copy handler runs", (await copy()) === 1);
 
   await unlockSites([SITE]); await sleep(300);
+  ok("switching it on shows the notice", (await inPage("!!document.getElementById('mousetools-unlock-note')")) === true);
   ok("unlocked: right-click is no longer cancelled", (await rightClick(70, 60)) === false);
   ok("unlocked: the page's copy handler never sees the copy", (await copy()) === 1);
   ok("unlocked: text is selectable again", (await inPage(`getComputedStyle(document.getElementById("txt")).userSelect`)) === "text");
@@ -133,6 +134,7 @@ try {
   let stuck = false;
   for (let i = 0; i < 40 && !stuck; i++) { stuck = await inIso("window.__MTU.on"); if (!stuck) await sleep(100); }
   ok("Unlock stays on for this site through a reload", stuck === true);
+  ok("a remembered site loads quietly: no notice on every page", (await inPage("!!document.getElementById('mousetools-unlock-note')")) === false);
   ok("the site is remembered in storage.local", JSON.stringify(await ev(`chrome.storage.local.get("unlock:sites").then(v => v["unlock:sites"])`)) === JSON.stringify([SITE]));
   ok("and still works after it", (await rightClick(70, 60)) === false);
 

@@ -68,8 +68,11 @@
         "*, *::before, *::after { -webkit-user-select: text !important; user-select: text !important;" +
         " -webkit-touch-callout: default !important; }";
 
-    // A short, plain notice when it switches on, in the top frame only: a
-    // tool that changes how the page behaves says so (nothing silent).
+    // A short, plain notice when you switch it on, in the top frame only: a
+    // tool that changes how the page behaves says so (nothing silent). Not
+    // on every page load of a remembered site: on a paper read daily that is
+    // noise (Magnus, 2026-12-08). Then the popup's purple switch and the
+    // options page's list are the standing record.
     function announce() {
         if (window !== window.top) return;
         const put = () => {
@@ -91,12 +94,12 @@
         else addEventListener("DOMContentLoaded", put, { once: true });
     }
 
-    function set(want) {
+    function set(want, live) {
         if (want === on) return;
         on = want;
         if (on) {
             (document.head || document.documentElement).appendChild(css);
-            announce();
+            if (live) announce();
         } else css.remove();
     }
 
@@ -108,7 +111,7 @@
                 .then((v) => set((v[SITES_KEY] || []).includes(SITE)), () => {});
             chrome.storage.onChanged.addListener((ch, area) => {
                 if (area === "local" && ch[SITES_KEY])
-                    set((ch[SITES_KEY].newValue || []).includes(SITE));
+                    set((ch[SITES_KEY].newValue || []).includes(SITE), true);
             });
         } catch (_) { /* extension reloaded under us: stay as we are */ }
     }

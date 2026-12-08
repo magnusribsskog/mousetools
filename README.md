@@ -42,7 +42,7 @@ node test/qr-matrices.mjs | python3 test/qr-check.py   # pip install segno zxing
 
 Set `--window-size`: the headless default viewport is too small for some fixtures. The load tests need a Chromium that allows `--load-extension` (the Playwright build or Chrome for Testing; branded Chrome 137 and later ignores it). They use `CHROME` if set, and otherwise the newest Playwright Chromium they can find (`npx playwright install chromium`).
 
-Results for 0.7.0, 8 December 2026: every fixture green, 427 of 427 browser checks and 325 of 325 QR checks, on Linux with Chrome for Testing 148 and Node 24. The previous release, 0.6.11, was also verified on Windows with Chrome for Testing 158 and Node 26. On a small Linux VM the load tests can take longer to start Chromium; they wait for what they need rather than for a fixed time.
+Results for 0.7.0, 8 December 2026: every fixture green, 429 of 429 browser checks and 325 of 325 QR checks, on Linux with Chrome for Testing 148 and Node 24. The previous release, 0.6.11, was also verified on Windows with Chrome for Testing 158 and Node 26. On a small Linux VM the load tests can take longer to start Chromium; they wait for what they need rather than for a fixed time.
 
 | Fixture | What it covers | Checks |
 | --- | --- | --- |
@@ -54,7 +54,7 @@ Results for 0.7.0, 8 December 2026: every fixture green, 427 of 427 browser chec
 | `acts-on-harness.html` | conditional clicks on a second element | 19 |
 | `pick-card-harness.html` | the pick card | 17 |
 | `qr-check.py` | the QR encoder against an independent encoder (segno) at every version 1–40 and level, and decoded by an independent reader (zxing-cpp) | 325 |
-| `grab-loadtest.mjs` | Unlock and Image under the pointer, against a hostile page and a cross-origin image server | 27 |
+| `grab-loadtest.mjs` | Unlock and Image under the pointer, against a hostile page and a cross-origin image server | 29 |
 | `extension-loadtest.mjs` | the real extension in headless Chromium, Piercer staying on through a reload, Keep Awake, the QR page | 21 |
 | `autostart-loadtest.mjs` | restart on page load, real extension | 8 |
 | `sound-loadtest.mjs` | tab muting, real extension | 8 |
