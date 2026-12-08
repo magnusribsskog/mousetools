@@ -140,7 +140,17 @@ try {
   ok("popup has the Piercer switch", !!(txt.result && txt.result.value), JSON.stringify(txt));
   const awk = (await PP.send("Runtime.evaluate", { expression: "document.getElementById('awake').textContent + ' | ' + document.getElementById('awake-note').textContent", returnByValue: true })).result;
   ok("popup has the Keep Awake switch and says what it cannot do", /KEEP SCREEN AWAKE/.test(awk.result.value) && /can't move your real pointer/.test(awk.result.value), awk.result.value);
-  W.close(); P.close(); PP.close();
+  const qrb = (await PP.send("Runtime.evaluate", { expression: "!!document.getElementById('qr')", returnByValue: true })).result;
+  ok("popup has the QR button", qrb.result.value === true, JSON.stringify(qrb));
+
+  // The QR page, as the popup opens it: loads clean and draws the code for the address it was given.
+  const qp = await (await fetch(`http://127.0.0.1:${PORT}/json/new?chrome-extension://${extId}/qr/qr.html?text=https%3A%2F%2Fexample.org%2F`, { method: "PUT" })).json();
+  const QP = conn(qp.webSocketDebuggerUrl); await QP.ready; await QP.send("Runtime.enable");
+  let qs = null;
+  for (let i = 0; i < 40; i++) { qs = (await QP.send("Runtime.evaluate", { expression: "document.getElementById('info').textContent + ' | ' + document.querySelectorAll('#preview svg path').length", returnByValue: true })).result; if (qs.result && /Version/.test(qs.result.value)) break; await sleep(125); }
+  const qexc = QP.events.filter(e => e.method === "Runtime.exceptionThrown");
+  ok("QR page opens without exceptions and draws the code", qexc.length === 0 && /^Version 2, 25×25 .* \| 1$/.test(qs.result.value), qs.result.value + JSON.stringify(qexc).slice(0, 200));
+  W.close(); P.close(); PP.close(); QP.close();
 } catch (e) { out.push("FAIL  harness crashed: " + e.stack); }
 chrome.kill();
 const fails = out.filter(l => l.startsWith("FAIL")).length;

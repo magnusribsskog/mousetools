@@ -1,4 +1,4 @@
-// MouseTools · popup (AutoClicker's circuit breaker, plus Piercer's and Keep Awake's switches)
+// MouseTools · popup (AutoClicker's circuit breaker, plus Piercer's and Keep Awake's switches, and the QR door)
 //
 // Two halves, and the split is the point (v0.5.6). The top half talks to the
 // page you are on and needs it to answer. The bottom half — the arm switch
@@ -242,6 +242,15 @@ const PAGE_PFX = "mt:";
         const nudging = !!(s && s.tabs.includes(tab.id));
         await chrome.runtime.sendMessage({ type: "AWAKE_NUDGE", tabId: tab.id, on: !nudging });
         drawAwake();
+    });
+
+    // ── QR code (MouseTools 0.7.0) ──────────────────────────────────────────
+    // Opens the generator in a tab, with this page's address already in it.
+    document.getElementById("qr").addEventListener("click", () => {
+        const url = chrome.runtime.getURL("qr/qr.html") +
+            (tab.url ? "?text=" + encodeURIComponent(tab.url) : "");
+        chrome.tabs.create({ url, index: tab.index + 1 });
+        window.close();
     });
 
     render(await frames("state"));
