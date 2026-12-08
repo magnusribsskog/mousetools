@@ -213,9 +213,14 @@
            because that is what a hand at that coordinate would hit. Same
            picture on screen, opposite behaviour, and nothing on the panel
            distinguished them. Found in the field 2026-08-21 (card 02). */
-        .panel .anchor { color: #7a7a86; margin: -4px 0 8px; line-height: 1.4;
+        .panel .anchor { color: #b4b4bc; margin: -4px 0 8px; line-height: 1.4;
                          word-break: break-word; }
-        .panel .anchor b { color: #ccc; font-weight: 400; }
+        .panel .anchor b { color: #fff; font-weight: 400; }
+        /* The aim switch ("bind to what is under it" / "click the spot
+           instead"). It had no colour of its own, so it fell back to the
+           browser's default black button text on the dark panel (Magnus,
+           2026-12-08). */
+        .panel .p-aim { color: #ffd700; border-color: #ffd700; padding: 3px 6px; }
         .panel .status { color: #666; font-style: italic; margin: 6px 0;
                          min-height: 14px; }
         .panel .status.bad { color: #ff4757; }
@@ -360,11 +365,15 @@
     // The new copy's delivery asks the old one first (background deliver()).
     window.__MT_SWEEP = () => { stillHere(); return retired; };
 
-    document.addEventListener("contextmenu", (e) => {
+    const noteCtx = (e) => {
         if (!stillHere()) return;
         if (e.target === host) return;
         lastCtx = { x: e.pageX, y: e.pageY };
-    }, true);
+    };
+    document.addEventListener("contextmenu", noteCtx, true);
+    // Unlock (MouseTools 0.7.0) stops page right-clicks before they reach the
+    // document, so it hands each one here instead.
+    window.__MT_CTX_FEED = noteCtx;
 
     // ── Element fingerprinting & re-finding (self-healing, v0.5) ────────────
     // Doctrine ported from the YT-Tuner self-healing module:
@@ -2840,7 +2849,7 @@
     // Test hook. Content scripts run in an isolated world, so real pages
     // never see this; the harness (which loads us as a plain script) does.
     window.__MT = {
-        version: "0.5.25",
+        version: "0.5.26",
         clickers, makeClicker, removeClicker, duplicateClicker,
         start, stop, stopAll, startAll, removeAll, save,
         enterPickMode, exitPickMode, fingerprint, refind, handleMessage,

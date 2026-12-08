@@ -81,7 +81,7 @@ try {
   ok("content scripts running in an isolated world", !!iso, JSON.stringify(ctxs.map(c => [c.name, c.auxData && c.auxData.type])));
   const inIso = async expr => (await P.send("Runtime.evaluate", { expression: expr, contextId: iso.id, returnByValue: true })).result;
   const both = await inIso("[!!window.__MT, !!window.__MTP, window.__MT && window.__MT.version].join(',')");
-  ok("AutoClicker and Piercer both loaded on the page", both.result.value === "true,true,0.5.25", both.result.value);
+  ok("AutoClicker and Piercer both loaded on the page", both.result.value === "true,true,0.5.26", both.result.value);
   const before = await inIso("window.__MTP.active");
   ok("Piercer starts off", before.result.value === false, JSON.stringify(before));
 

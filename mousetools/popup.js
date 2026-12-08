@@ -213,9 +213,20 @@ const PAGE_PFX = "mt:";
     const nudgeEl = document.getElementById("nudge");
     const awakeNoteEl = document.getElementById("awake-note");
     const scriptable = /^(https?|file):/.test(tab.url || "");
+    // A worker that does not answer is an old one: Chrome rereads an unpacked
+    // extension's popup from disk, but runs the new worker (and grants new
+    // permissions) only after a reload. Say that instead of drawing nothing.
+    const STALE = "reload MouseTools in chrome://extensions";
+    const ask = (msg) => chrome.runtime.sendMessage(msg).catch(() => null);
     async function drawAwake() {
-        const s = await chrome.runtime.sendMessage({ type: "AWAKE_GET" })
-                  || { on: false, tabs: [] };
+        const s = await ask({ type: "AWAKE_GET" });
+        if (!s) {
+            awakeEl.disabled = nudgeEl.disabled = true;
+            awakeEl.textContent = STALE; nudgeEl.textContent = "—";
+            awakeNoteEl.textContent = "This part of MouseTools was updated but not yet reloaded.";
+            return;
+        }
+        awakeEl.disabled = false;
         const nudging = s.tabs.includes(tab.id);
         awakeEl.classList.toggle("on", s.on);
         awakeEl.textContent = s.on ? "◉ SCREEN KEPT AWAKE — turn off" : "○ KEEP SCREEN AWAKE";
@@ -253,8 +264,33 @@ const PAGE_PFX = "mt:";
         window.close();
     });
 
+    // ── Unlock (MouseTools 0.7.0) ───────────────────────────────────────────
+    // Per tab and per site. The site is the tab's origin, the same value
+    // every frame of the page computes for itself.
+    const unlockEl = document.getElementById("unlock");
+    let site = null;
+    try { const u = new URL(tab.url); site = /^(https?|file):$/.test(u.protocol) ? u.origin : null; } catch (_) {}
+    if (site === "null") site = "file://";
+    async function drawUnlock() {
+        if (!site) { unlockEl.disabled = true; unlockEl.textContent = "not available on this page"; return; }
+        const r = await ask({ type: "UNLOCK_GET", tabId: tab.id });
+        if (!r) { unlockEl.disabled = true; unlockEl.textContent = STALE; return; }
+        const on = r.sites.includes(site);
+        unlockEl.disabled = false;
+        unlockEl.classList.toggle("on", on);
+        unlockEl.textContent = on ? "◉ UNLOCKED ON THIS SITE — lock" : "○ UNLOCK RIGHT-CLICK & COPY";
+    }
+    unlockEl.addEventListener("click", async () => {
+        if (!site) return;
+        const r = await chrome.runtime.sendMessage({ type: "UNLOCK_GET", tabId: tab.id });
+        const on = !!(r && r.sites.includes(site));
+        await chrome.runtime.sendMessage({ type: "UNLOCK_SETTAB", tabId: tab.id, site, on: !on });
+        drawUnlock();
+    });
+
     render(await frames("state"));
     drawAwake();
+    drawUnlock();
     drawPierce();
     drawArm();
     drawPages();
