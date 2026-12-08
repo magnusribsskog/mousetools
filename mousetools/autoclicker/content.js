@@ -184,7 +184,11 @@
         .panel h3 { color: #ffd700; font-size: 12px; margin-bottom: 8px; }
         .panel .frow { display: flex; justify-content: space-between;
                        align-items: center; margin-bottom: 6px; gap: 8px; }
-        .panel label { color: #888; white-space: nowrap; }
+        /* Labels may wrap; the fields beside them keep their size. With
+           nowrap, "stop after (clicks, 0=∞)" plus its 70px box was wider
+           than the panel, and the box hung outside it (Magnus, 2026-12-08). */
+        .panel label { color: #888; min-width: 0; line-height: 1.3; }
+        .panel .frow > input, .panel .frow > select { flex: none; }
         .panel input[type=checkbox] { width: auto; accent-color: #ffd700; }
         .panel select {
             background: #1a1a1a; border: 1px solid #333; border-radius: 4px;
@@ -220,7 +224,8 @@
            instead"). It had no colour of its own, so it fell back to the
            browser's default black button text on the dark panel (Magnus,
            2026-12-08). */
-        .panel .p-aim { color: #ffd700; border-color: #ffd700; padding: 3px 6px; }
+        .panel .p-aim { display: block; width: 100%; text-align: center; color: #ffd700;
+                        border-color: #ffd700; padding: 4px 8px; line-height: 1.3; }
         .panel .status { color: #666; font-style: italic; margin: 6px 0;
                          min-height: 14px; }
         .panel .status.bad { color: #ff4757; }
