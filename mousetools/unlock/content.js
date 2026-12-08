@@ -1,8 +1,12 @@
 // MouseTools — Unlock · content script (document_start, every frame)
 //
 // Gives back right-click, text selection, copy and paste on a page that
-// takes them away. Switched on from the popup for this tab and this site; it
-// stays on as you move around the site in that tab, and nowhere else.
+// takes them away. Switched on from the popup, per SITE, and remembered:
+// every tab of that site, now and after a restart, until you switch it off
+// (popup) or forget it (options page). Per site, not everywhere, so it never
+// follows you into a web editor whose own right-click and paste you need.
+// (Per tab and per session until later on 2026-12-08: Magnus hit a paper that
+// blocks selection and wanted it on there for good.)
 //
 // HOW. Pages block these by listening for the event and cancelling it
 // (contextmenu, selectstart, copy, cut, paste, dragstart), or with
@@ -31,7 +35,8 @@
     if (window.__MTU_LOADED) return;
     window.__MTU_LOADED = true;
 
-    const hasChrome = typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.onMessage;
+    const canStore = typeof chrome !== "undefined" && chrome.storage && chrome.storage.local;
+    const SITES_KEY = "unlock:sites";   // chrome.storage.local: the unlocked sites, as origins
     const EVENTS = ["contextmenu", "selectstart", "copy", "cut", "paste", "dragstart"];
     const OUR_HOSTS = new Set(["mousetools-root", "mousetools-piercer-root", "mousetools-grab-root",
                                "mousetools-unlock-note"]);
@@ -95,13 +100,16 @@
         } else css.remove();
     }
 
-    if (hasChrome) {
-        chrome.runtime.onMessage.addListener((msg) => {
-            if (msg && msg.type === "UNLOCK_SET" && msg.site === SITE) set(!!msg.on);
-        });
+    // Read the list ourselves, and follow it: switching a site on or off in
+    // the popup reaches every open tab of that site through onChanged.
+    if (canStore) {
         try {
-            chrome.runtime.sendMessage({ type: "UNLOCK_ASK", site: SITE })
-                .then((r) => { if (r && r.on) set(true); }, () => {});
+            chrome.storage.local.get(SITES_KEY)
+                .then((v) => set((v[SITES_KEY] || []).includes(SITE)), () => {});
+            chrome.storage.onChanged.addListener((ch, area) => {
+                if (area === "local" && ch[SITES_KEY])
+                    set((ch[SITES_KEY].newValue || []).includes(SITE));
+            });
         } catch (_) { /* extension reloaded under us: stay as we are */ }
     }
 

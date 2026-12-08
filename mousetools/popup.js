@@ -265,26 +265,27 @@ const PAGE_PFX = "mt:";
     });
 
     // ── Unlock (MouseTools 0.7.0) ───────────────────────────────────────────
-    // Per tab and per site. The site is the tab's origin, the same value
-    // every frame of the page computes for itself.
+    // Per site, remembered in storage.local; every page of the site reads the
+    // list itself, so this only writes it. The site is the tab's origin, the
+    // same value every frame of the page computes for itself.
+    const UNLOCK_KEY = "unlock:sites";
     const unlockEl = document.getElementById("unlock");
     let site = null;
     try { const u = new URL(tab.url); site = /^(https?|file):$/.test(u.protocol) ? u.origin : null; } catch (_) {}
     if (site === "null") site = "file://";
+    const unlockedSites = async () => (await chrome.storage.local.get(UNLOCK_KEY))[UNLOCK_KEY] || [];
     async function drawUnlock() {
         if (!site) { unlockEl.disabled = true; unlockEl.textContent = "not available on this page"; return; }
-        const r = await ask({ type: "UNLOCK_GET", tabId: tab.id });
-        if (!r) { unlockEl.disabled = true; unlockEl.textContent = STALE; return; }
-        const on = r.sites.includes(site);
+        const on = (await unlockedSites()).includes(site);
         unlockEl.disabled = false;
         unlockEl.classList.toggle("on", on);
         unlockEl.textContent = on ? "◉ UNLOCKED ON THIS SITE — lock" : "○ UNLOCK RIGHT-CLICK & COPY";
     }
     unlockEl.addEventListener("click", async () => {
         if (!site) return;
-        const r = await chrome.runtime.sendMessage({ type: "UNLOCK_GET", tabId: tab.id });
-        const on = !!(r && r.sites.includes(site));
-        await chrome.runtime.sendMessage({ type: "UNLOCK_SETTAB", tabId: tab.id, site, on: !on });
+        const sites = new Set(await unlockedSites());
+        if (sites.has(site)) sites.delete(site); else sites.add(site);
+        await chrome.storage.local.set({ [UNLOCK_KEY]: [...sites].sort() });
         drawUnlock();
     });
 

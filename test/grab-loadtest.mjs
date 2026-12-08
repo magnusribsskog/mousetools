@@ -90,7 +90,8 @@ try {
   ok("service worker started", !!sw);
   const W = conn(sw.webSocketDebuggerUrl); await W.ready;
   const ev = async (expr) => val(await W.send("Runtime.evaluate", { expression: expr, awaitPromise: true, returnByValue: true }));
-  ok("Unlock and Grab workers loaded", (await ev("[typeof setUnlock, typeof grabAt, typeof grabFetch].join()")) === "function,function,function");
+  ok("Grab's worker loaded", (await ev("[typeof grabAt, typeof grabFetch].join()")) === "function,function");
+  const unlockSites = (list) => ev(`chrome.storage.local.set({ "unlock:sites": ${JSON.stringify(list)} })`);
 
   // Open the page now that the extension is up, so content scripts are registered.
   const tab = await J(`/json/new?${SITE}/`, { method: "PUT" });
@@ -121,7 +122,7 @@ try {
   ok("locked: the page cancels right-click", (await rightClick(70, 60)) === true);
   ok("locked: the page's copy handler runs", (await copy()) === 1);
 
-  await ev(`setUnlock(${tabId}, "${SITE}", true)`); await sleep(300);
+  await unlockSites([SITE]); await sleep(300);
   ok("unlocked: right-click is no longer cancelled", (await rightClick(70, 60)) === false);
   ok("unlocked: the page's copy handler never sees the copy", (await copy()) === 1);
   ok("unlocked: text is selectable again", (await inPage(`getComputedStyle(document.getElementById("txt")).userSelect`)) === "text");
@@ -132,6 +133,7 @@ try {
   let stuck = false;
   for (let i = 0; i < 40 && !stuck; i++) { stuck = await inIso("window.__MTU.on"); if (!stuck) await sleep(100); }
   ok("Unlock stays on for this site through a reload", stuck === true);
+  ok("the site is remembered in storage.local", JSON.stringify(await ev(`chrome.storage.local.get("unlock:sites").then(v => v["unlock:sites"])`)) === JSON.stringify([SITE]));
   ok("and still works after it", (await rightClick(70, 60)) === false);
 
   // Grab: right-click over the covered photo, then the menu item's own path.
@@ -177,8 +179,30 @@ try {
   ok("and still finds nothing on bare page", (await inIso("window.__MTG.lastFound.length")) === 0);
   await inIso("window.__MTG.close()");
 
-  await ev(`setUnlock(${tabId}, "${SITE}", false)`); await sleep(300);
-  ok("locked again: the page cancels right-click again", (await rightClick(70, 60)) === true);
+  // Per site, every tab: a second tab of the same site opens unlocked.
+  const tab2 = await J(`/json/new?${SITE}/second`, { method: "PUT" });
+  const P2 = conn(tab2.webSocketDebuggerUrl); await P2.ready; await P2.send("Runtime.enable");
+  let on2 = false;
+  for (let i = 0; i < 80 && !on2; i++) {
+    for (const c of P2.events.filter(e => e.method === "Runtime.executionContextCreated").map(e => e.params.context)
+                     .filter(c => c.auxData && c.auxData.type === "isolated")) {
+      if (val(await P2.send("Runtime.evaluate", { expression: "!!(window.__MTU && window.__MTU.on)", contextId: c.id, returnByValue: true }))) on2 = true;
+    }
+    if (!on2) await sleep(125);
+  }
+  ok("a second tab of the same site opens unlocked", on2);
+  P2.close(); await J(`/json/close/${tab2.id}`).catch(() => {});
+
+  // Forgetting it on the options page locks the open page at once.
+  const ext = sw.url.split("/")[2];
+  const op = await J(`/json/new?chrome-extension://${ext}/options.html`, { method: "PUT" });
+  const O = conn(op.webSocketDebuggerUrl); await O.ready; await O.send("Runtime.enable");
+  let listed = "";
+  for (let i = 0; i < 40 && !listed.includes(SITE); i++) { listed = val(await O.send("Runtime.evaluate", { expression: "document.getElementById('unlocked').textContent", returnByValue: true })) || ""; if (!listed.includes(SITE)) await sleep(125); }
+  ok("the options page lists the unlocked site", listed.includes(SITE), listed);
+  await O.send("Runtime.evaluate", { expression: "document.querySelector('#unlocked button').click()" }); await sleep(400);
+  O.close();
+  ok("forgotten there: the open page cancels right-click again", (await rightClick(70, 60)) === true);
   ok("and its selection rule is back", (await inPage(`getComputedStyle(document.getElementById("txt")).userSelect`)) === "none");
   W.close(); P.close();
 } catch (e) { out.push("FAIL  harness crashed: " + e.stack); }

@@ -13,9 +13,12 @@
 //     its on-page announcement (ring, outline, readout) says it is on.
 //   - commands: AutoClicker's alone since MouseTools 0.7.0 (Piercer's chord was dropped).
 //   - storage.session, by prefix: AutoClicker's mute (mute:), Piercer's per-tab
-//     mode (mtp:), Keep Awake (awake:), Unlock's sites per tab (unlock:).
+//     mode (mtp:), Keep Awake (awake:).
+//   - storage.local also holds Unlock's site list (unlock:sites), which the
+//     popup and options page write and every page reads itself: Unlock has
+//     no worker part.
 //   - the context menu: AutoClicker creates all three items (its two and
 //     Grab's), in one removeAll() callback; each worker answers only its own.
 //   - toast() lives in autoclicker/background.js; Grab uses it too.
 importScripts("autoclicker/background.js", "piercer/background.js", "awake/background.js",
-              "unlock/background.js", "grab/background.js");
+              "grab/background.js");
