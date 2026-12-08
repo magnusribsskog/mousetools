@@ -1,4 +1,4 @@
-// MouseTools · popup (AutoClicker's circuit breaker, plus Piercer's switch)
+// MouseTools · popup (AutoClicker's circuit breaker, plus Piercer's and Keep Awake's switches)
 //
 // Two halves, and the split is the point (v0.5.6). The top half talks to the
 // page you are on and needs it to answer. The bottom half — the arm switch
@@ -205,7 +205,47 @@ const PAGE_PFX = "mt:";
         setTimeout(drawPierce, 80);
     });
 
+    // ── Keep Awake (MouseTools 0.7.0) ──────────────────────────────────────────────────
+    // The worker owns the state (storage.session) and the power request; the
+    // popup only asks and tells. Works on any tab, chrome:// pages included,
+    // except that a page we cannot script cannot be nudged.
+    const awakeEl = document.getElementById("awake");
+    const nudgeEl = document.getElementById("nudge");
+    const awakeNoteEl = document.getElementById("awake-note");
+    const scriptable = /^(https?|file):/.test(tab.url || "");
+    async function drawAwake() {
+        const s = await chrome.runtime.sendMessage({ type: "AWAKE_GET" })
+                  || { on: false, tabs: [] };
+        const nudging = s.tabs.includes(tab.id);
+        awakeEl.classList.toggle("on", s.on);
+        awakeEl.textContent = s.on ? "◉ SCREEN KEPT AWAKE — turn off" : "○ KEEP SCREEN AWAKE";
+        nudgeEl.classList.toggle("on", nudging);
+        nudgeEl.disabled = !scriptable;
+        nudgeEl.textContent = !scriptable ? "this page can't be nudged"
+            : nudging ? "◉ nudging this tab — stop" : "○ also nudge this tab";
+        const others = s.tabs.filter(t => t !== tab.id).length;
+        awakeNoteEl.textContent = (s.on
+            ? "Your computer won't sleep or lock the screen while this is on. "
+            : "Stops your computer sleeping or locking the screen. ")
+            + "Nudging sends a tiny fake mouse movement to the tab every 30 s, "
+            + "which keeps most sites from logging you out for being idle. "
+            + "It can't move your real pointer, so desktop apps may still show you as away."
+            + (others ? ` Also nudging ${others} other tab${others > 1 ? "s" : ""}.` : "");
+    }
+    awakeEl.addEventListener("click", async () => {
+        const s = await chrome.runtime.sendMessage({ type: "AWAKE_GET" });
+        await chrome.runtime.sendMessage({ type: "AWAKE_SET", on: !(s && s.on) });
+        drawAwake();
+    });
+    nudgeEl.addEventListener("click", async () => {
+        const s = await chrome.runtime.sendMessage({ type: "AWAKE_GET" });
+        const nudging = !!(s && s.tabs.includes(tab.id));
+        await chrome.runtime.sendMessage({ type: "AWAKE_NUDGE", tabId: tab.id, on: !nudging });
+        drawAwake();
+    });
+
     render(await frames("state"));
+    drawAwake();
     drawPierce();
     drawArm();
     drawPages();
