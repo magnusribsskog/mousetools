@@ -69,20 +69,62 @@
         return found;
     }
 
+    // Elements the browser's hit test leaves out. elementsFromPoint skips
+    // anything with pointer-events: none, and "make the photo ignore the
+    // mouse" is a common way to stop it being saved (Flickr's viewer,
+    // 2026-12-08: Grab found nothing there). So also look by box: every
+    // element whose rectangle covers the point and that is actually drawn.
+    // Only run on demand, once per right-click, so walking the page is fine.
+    function coveringAt(x, y, skip) {
+        const out = [];
+        const walk = (root) => {
+            for (const el of root.querySelectorAll("*")) {
+                if (el.shadowRoot) walk(el.shadowRoot);
+                if (skip.has(el) || (el.id && OUR_HOSTS.has(el.id))) continue;
+                const r = el.getBoundingClientRect();
+                if (r.width < 1 || r.height < 1 || x < r.left || x >= r.right || y < r.top || y >= r.bottom) continue;
+                const cs = getComputedStyle(el);
+                if (cs.pointerEvents !== "none") continue;   // anything else the hit test already saw or ruled out
+                if (cs.visibility === "hidden" || parseFloat(cs.opacity) < 0.05) continue;
+                if (!clipsAllow(el, x, y)) continue;
+                out.push(el);
+            }
+        };
+        walk(document);
+        return out;
+    }
+    // A box can cover the point while an ancestor's overflow clip hides that
+    // part of it (a slide waiting outside a carousel's window). Check them.
+    function clipsAllow(el, x, y) {
+        for (let a = el.parentElement; a && a !== document.documentElement; a = a.parentElement) {
+            const ov = getComputedStyle(a).overflow;
+            if (ov === "visible") continue;
+            const r = a.getBoundingClientRect();
+            if (x < r.left || x >= r.right || y < r.top || y >= r.bottom) return false;
+        }
+        return true;
+    }
+
     function find(x, y) {
         const stack = stackAt(x, y);
         const out = [], urls = new Set();
-        stack.forEach((el, depth) => {
+        const take = (el, extra) => {
             for (const c of imagesOf(el)) {
                 if (c.url && urls.has(c.url)) continue;
                 if (c.url) urls.add(c.url);
-                // Layers drawn above it that are not its own ancestors: the
-                // overlays it sits under.
-                c.under = stack.slice(0, depth).filter(o => !o.contains(el)).length;
-                c.el = el;
+                Object.assign(c, extra, { el });
                 out.push(c);
             }
+        };
+        stack.forEach((el, depth) => {
+            // Layers drawn above it that are not its own ancestors: the
+            // overlays it sits under.
+            take(el, { under: stack.slice(0, depth).filter(o => !o.contains(el)).length });
         });
+        // Then what the mouse cannot reach. Later in the document usually means
+        // drawn on top, so those come first: a rough order, not a promise.
+        const hidden = coveringAt(x, y, new Set(stack)).reverse();
+        for (const el of hidden) take(el, { hidden: true, under: 0 });
         return out.slice(0, MAX_CANDIDATES);
     }
 
@@ -192,6 +234,7 @@
         if (c.w && c.h) bits.push(`${c.w}×${c.h}`);
         if (c.url && /^https?:/i.test(c.url)) { try { bits.push(new URL(c.url).hostname); } catch (_) {} }
         if (c.under) bits.push(`under ${c.under} layer${c.under > 1 ? "s" : ""}`);
+        if (c.hidden) bits.push("set to ignore the mouse");
         return bits.join(" · ");
     }
 
@@ -291,7 +334,7 @@
         const p = window.__MT_LAST_CTX;
         if (!p) return "no-point";
         const list = find(p.clientX, p.clientY);
-        api.lastFound = list.map(c => ({ kind: c.kind, url: c.url || null, under: c.under, w: c.w, h: c.h }));
+        api.lastFound = list.map(c => ({ kind: c.kind, url: c.url || null, under: c.under, hidden: !!c.hidden, w: c.w, h: c.h }));
         show(list, p.clientX, p.clientY);
         return list.length;
     }

@@ -37,6 +37,7 @@ const BG = png(40, 40, () => [0, 160, 0]);
 
 const listen = (handler) => new Promise(r => { const s = createServer(handler); s.listen(0, "127.0.0.1", () => r(s)); });
 const imgSrv = await listen((req, res) => {
+  req.url = req.url.split("?")[0];
   if (req.url === "/photo.png") { res.writeHead(200, { "content-type": "image/png" }); return res.end(PHOTO); }
   if (req.url === "/bg.png") { res.writeHead(200, { "content-type": "image/png" }); return res.end(BG); }
   res.writeHead(404); res.end();
@@ -48,6 +49,9 @@ const PAGE_HTML = `<!DOCTYPE html><html><body style="margin:0;user-select:none;-
 <div id="bg" style="position:absolute;left:300px;top:20px;width:80px;height:80px;background:url(${IMG}/bg.png)"></div>
 <canvas id="cv" width="60" height="40" style="position:absolute;left:20px;top:200px"></canvas>
 <p id="txt" style="position:absolute;left:20px;top:300px">Select me if you can.</p>
+<div id="viewer" style="position:absolute;left:420px;top:20px;width:160px;height:100px;overflow:hidden">
+  <img id="ghost" src="${IMG}/photo.png?ghost" style="pointer-events:none;width:200px;height:120px"></div>
+<div id="pebg" style="position:absolute;left:420px;top:150px;width:80px;height:80px;pointer-events:none;background:url(${IMG}/bg.png?pe)"></div>
 <script>
   window.copyBlocked = 0;
   document.addEventListener("contextmenu", e => e.preventDefault());
@@ -155,6 +159,22 @@ try {
   await rightClick(40, 215); await ev(`grabAt(${tabId}, 0)`);
   const cvs = await inIso(`window.__MTG.saveOriginalAt(0).then(() => window.__MTG.lastFound[0].kind + "," + window.__MTG.lastSaved.type)`);
   ok("Grab saves a canvas as PNG", cvs === "canvas,image/png", cvs);
+  await inIso("window.__MTG.close()");
+
+  // The Flickr shape (2026-12-08): an image the mouse cannot reach (pointer-events: none) is
+  // invisible to elementsFromPoint, so Grab must also look by box.
+  await rightClick(480, 60); await ev(`grabAt(${tabId}, 0)`);
+  const gh = await inIso("JSON.stringify(window.__MTG.lastFound)");
+  ok("Grab finds an image that ignores the mouse", /photo\.png\?ghost/.test(gh) && /"hidden":true/.test(gh), gh);
+  const ghs = await inIso(`window.__MTG.saveOriginalAt(0).then(() => window.__MTG.lastSaved.size)`);
+  ok("and saves its original", ghs === PHOTO.length, String(ghs));
+  await inIso("window.__MTG.close()");
+  await rightClick(450, 180); await ev(`grabAt(${tabId}, 0)`);
+  const pb = await inIso("JSON.stringify(window.__MTG.lastFound)");
+  ok("and a background image that ignores the mouse", /bg\.png\?pe/.test(pb), pb);
+  await inIso("window.__MTG.close()");
+  await rightClick(700, 400); await ev(`grabAt(${tabId}, 0)`);
+  ok("and still finds nothing on bare page", (await inIso("window.__MTG.lastFound.length")) === 0);
   await inIso("window.__MTG.close()");
 
   await ev(`setUnlock(${tabId}, "${SITE}", false)`); await sleep(300);
